@@ -1,0 +1,283 @@
+// VoxBot: traduce voz a texto en tiempo real en canales de voz de Discord.
+// Flujo: voz -> Groq Whisper (transcripción) -> Groq LLM (traducción) -> canal de texto.
+import 'dotenv/config';
+import http from 'node:http';
+import {
+  Client,
+  Events,
+  GatewayIntentBits,
+  SlashCommandBuilder,
+} from 'discord.js';
+import {
+  joinVoiceChannel,
+  getVoiceConnection,
+  entersState,
+  VoiceConnectionStatus,
+  EndBehaviorType,
+} from '@discordjs/voice';
+import prism from 'prism-media';
+
+const TOKEN = process.env.DISCORD_TOKEN;
+const GROQ_KEY = process.env.GROQ_API_KEY;
+if (!TOKEN || !GROQ_KEY) {
+  console.error('Faltan DISCORD_TOKEN o GROQ_API_KEY en las variables de entorno.');
+  process.exit(1);
+}
+
+const STT_MODEL = process.env.STT_MODEL || 'whisper-large-v3-turbo';
+const LLM_MODEL = process.env.LLM_MODEL || 'llama-3.1-8b-instant';
+const DEFAULT_TARGET = process.env.DEFAULT_TARGET || 'español';
+
+const SILENCE_MS = 900;          // silencio que cierra una frase
+const MIN_SECONDS = 0.6;         // fragmentos más cortos se descartan
+const MAX_SECONDS = 12;          // si alguien habla sin parar, se corta cada 12 s
+const ENERGY_GATE = 350;         // volumen medio mínimo (evita alucinaciones con ruido)
+const MAX_BYTES = MAX_SECONDS * 48000 * 2 * 2; // PCM 48 kHz estéreo 16 bits
+
+const GROQ = 'https://api.groq.com/openai/v1';
+const targets = new Map();  // guildId -> idioma destino
+const sessions = new Map(); // guildId -> { textChannel, active:Set, onSpeak }
+
+// ---------- audio ----------
+function toMono16k(pcm) {
+  // s16le estéreo 48 kHz -> s16le mono 16 kHz (toma 1 de cada 3 muestras)
+  const outFrames = Math.floor(pcm.length / 4 / 3);
+  const out = Buffer.alloc(outFrames * 2);
+  for (let i = 0; i < outFrames; i++) {
+    const o = i * 3 * 4;
+    out.writeInt16LE((pcm.readInt16LE(o) + pcm.readInt16LE(o + 2)) >> 1, i * 2);
+  }
+  return out;
+}
+
+function meanAbs(mono) {
+  let sum = 0;
+  let n = 0;
+  for (let i = 0; i + 1 < mono.length; i += 100) {
+    sum += Math.abs(mono.readInt16LE(i));
+    n++;
+  }
+  return n ? sum / n : 0;
+}
+
+function wav(pcm) {
+  const h = Buffer.alloc(44);
+  h.write('RIFF', 0);
+  h.writeUInt32LE(36 + pcm.length, 4);
+  h.write('WAVE', 8);
+  h.write('fmt ', 12);
+  h.writeUInt32LE(16, 16);
+  h.writeUInt16LE(1, 20);      // PCM
+  h.writeUInt16LE(1, 22);      // mono
+  h.writeUInt32LE(16000, 24);  // sample rate
+  h.writeUInt32LE(32000, 28);  // byte rate
+  h.writeUInt16LE(2, 32);
+  h.writeUInt16LE(16, 34);
+  h.write('data', 36);
+  h.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([h, pcm]);
+}
+
+// ---------- Groq ----------
+async function transcribe(mono) {
+  const form = new FormData();
+  form.append('file', new Blob([wav(mono)], { type: 'audio/wav' }), 'audio.wav');
+  form.append('model', STT_MODEL);
+  form.append('response_format', 'verbose_json');
+  form.append('temperature', '0');
+  const r = await fetch(`${GROQ}/audio/transcriptions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${GROQ_KEY}` },
+    body: form,
+  });
+  if (!r.ok) throw new Error(`STT ${r.status}: ${await r.text()}`);
+  const j = await r.json();
+  return { text: (j.text || '').trim(), lang: j.language || '?' };
+}
+
+async function translate(text, target) {
+  const r = await fetch(`${GROQ}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${GROQ_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: LLM_MODEL,
+      temperature: 0,
+      messages: [
+        {
+          role: 'system',
+          content:
+            `Eres un traductor. Traduce el texto del usuario al idioma: ${target}. ` +
+            'Responde SOLO con la traducción, sin comentarios. ' +
+            'Si ya está en ese idioma, devuélvelo igual.',
+        },
+        { role: 'user', content: text },
+      ],
+    }),
+  });
+  if (!r.ok) throw new Error(`LLM ${r.status}: ${await r.text()}`);
+  const j = await r.json();
+  return j.choices[0].message.content.trim();
+}
+
+// ---------- pipeline por hablante ----------
+async function handleChunk(pcm, userId, guildId, session) {
+  const mono = toMono16k(pcm);
+  if (mono.length / 32000 < MIN_SECONDS) return;
+  if (meanAbs(mono) < ENERGY_GATE) return;
+
+  const { text, lang } = await transcribe(mono);
+  if (text.length < 2) return;
+
+  const translated = await translate(text, targets.get(guildId) || DEFAULT_TARGET);
+  const guild = session.textChannel.guild;
+  const member =
+    guild.members.cache.get(userId) || (await guild.members.fetch(userId).catch(() => null));
+  const name = member?.displayName || userId;
+  await session.textChannel.send(`**${name}** (${lang}): ${text}\n> ${translated}`);
+}
+
+function listen(connection, userId, guildId, session) {
+  if (session.active.has(userId)) return;
+  session.active.add(userId);
+
+  const opus = connection.receiver.subscribe(userId, {
+    end: { behavior: EndBehaviorType.AfterSilence, duration: SILENCE_MS },
+  });
+  const decoder = new prism.opus.Decoder({ rate: 48000, channels: 2, frameSize: 960 });
+
+  let chunks = [];
+  let bytes = 0;
+  let closed = false;
+
+  const flush = () => {
+    if (!bytes) return;
+    const pcm = Buffer.concat(chunks);
+    chunks = [];
+    bytes = 0;
+    handleChunk(pcm, userId, guildId, session).catch((e) =>
+      console.error('Error procesando audio:', e.message),
+    );
+  };
+  const done = () => {
+    if (closed) return;
+    closed = true;
+    flush();
+    session.active.delete(userId);
+  };
+
+  decoder.on('data', (d) => {
+    chunks.push(d);
+    bytes += d.length;
+    if (bytes >= MAX_BYTES) flush();
+  });
+  decoder.on('end', done);
+  decoder.on('close', done);
+  decoder.on('error', (e) => {
+    console.error('Decoder:', e.message);
+    done();
+  });
+  opus.on('error', (e) => {
+    console.error('Stream de voz:', e.message);
+    done();
+  });
+  opus.pipe(decoder);
+}
+
+// ---------- Discord ----------
+const client = new Client({
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
+});
+
+const commands = [
+  new SlashCommandBuilder()
+    .setName('join')
+    .setDescription('Entra a tu canal de voz y traduce lo que se hable'),
+  new SlashCommandBuilder()
+    .setName('idioma')
+    .setDescription('Cambia el idioma destino (ej. español, English, français)')
+    .addStringOption((o) =>
+      o.setName('idioma').setDescription('Idioma destino').setRequired(true),
+    ),
+  new SlashCommandBuilder()
+    .setName('leave')
+    .setDescription('Detiene la traducción y sale del canal de voz'),
+].map((c) => c.toJSON());
+
+client.once(Events.ClientReady, async (c) => {
+  console.log(`Conectado como ${c.user.tag}`);
+  await c.application.commands.set(commands);
+});
+
+client.on(Events.InteractionCreate, async (i) => {
+  if (!i.isChatInputCommand() || !i.guild) return;
+
+  if (i.commandName === 'idioma') {
+    targets.set(i.guildId, i.options.getString('idioma', true));
+    return i.reply(`Idioma destino: **${targets.get(i.guildId)}**`);
+  }
+
+  if (i.commandName === 'leave') {
+    const conn = getVoiceConnection(i.guildId);
+    if (!conn) return i.reply({ content: 'No estoy en un canal de voz.', ephemeral: true });
+    const s = sessions.get(i.guildId);
+    if (s) conn.receiver.speaking.off('start', s.onSpeak);
+    sessions.delete(i.guildId);
+    conn.destroy();
+    return i.reply('Listo, salí del canal.');
+  }
+
+  if (i.commandName === 'join') {
+    const channel = i.member?.voice?.channel;
+    if (!channel) {
+      return i.reply({ content: 'Primero entra a un canal de voz.', ephemeral: true });
+    }
+    if (sessions.has(i.guildId)) {
+      return i.reply({ content: 'Ya estoy traduciendo aquí.', ephemeral: true });
+    }
+    await i.deferReply();
+    try {
+      const connection = joinVoiceChannel({
+        channelId: channel.id,
+        guildId: i.guildId,
+        adapterCreator: i.guild.voiceAdapterCreator,
+        selfDeaf: false,
+      });
+      await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
+
+      const session = { textChannel: i.channel, active: new Set(), onSpeak: null };
+      session.onSpeak = (userId) => listen(connection, userId, i.guildId, session);
+      connection.receiver.speaking.on('start', session.onSpeak);
+      sessions.set(i.guildId, session);
+
+      connection.on(VoiceConnectionStatus.Disconnected, async () => {
+        try {
+          await Promise.race([
+            entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
+            entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
+          ]);
+        } catch {
+          sessions.delete(i.guildId);
+          connection.destroy();
+        }
+      });
+
+      await i.editReply(
+        `Escuchando. Traduzco a **${targets.get(i.guildId) || DEFAULT_TARGET}** en este canal. Cambia con /idioma.`,
+      );
+    } catch (e) {
+      console.error('No pude unirme a voz:', e);
+      getVoiceConnection(i.guildId)?.destroy();
+      await i.editReply('No pude conectarme al canal de voz. Revisa los permisos Connect y Speak.');
+    }
+  }
+});
+
+// Servidor mínimo para Render + UptimeRobot
+http
+  .createServer((_, res) => res.end('ok'))
+  .listen(Number(process.env.PORT) || 8080);
+
+client.login(TOKEN);
