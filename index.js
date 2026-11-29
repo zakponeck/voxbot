@@ -199,7 +199,20 @@ const commands = [
     .setName('idioma')
     .setDescription('Cambia el idioma destino (ej. español, English, français)')
     .addStringOption((o) =>
-      o.setName('idioma').setDescription('Idioma destino').setRequired(true),
+      o.setName('idioma').setDescription('Idioma destino').setRequired(true)
+                       .addChoices(
+                         { name: 'español', value: 'español' },
+                         { name: 'inglés', value: 'inglés' },
+                         { name: 'polaco', value: 'polaco' },
+                         { name: 'francés', value: 'francés' },
+                         { name: 'alemán', value: 'alemán' },
+                         { name: 'italiano', value: 'italiano' },
+                         { name: 'portugués', value: 'portugués' },
+                         { name: 'japonés', value: 'japonés' },
+                         { name: 'chino', value: 'chino' },
+                         { name: 'coreano', value: 'coreano' },
+                         { name: 'ruso', value: 'ruso' },
+                      ),
     ),
   new SlashCommandBuilder()
     .setName('leave')
