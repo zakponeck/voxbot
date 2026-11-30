@@ -23,10 +23,42 @@ import {
 import prism from 'prism-media';
 
 const TOKEN = process.env.DISCORD_TOKEN;
-const GROQ_KEY = process.env.GROQ_API_KEY;
-if (!TOKEN || !GROQ_KEY) {
+const GROQ_KEYS = (process.env.GROQ_API_KEYS || process.env.GROQ_API_KEY || '').split(',').map((s) => s.trim()).filter(Boolean);
+if (!TOKEN || !GROQ_KEYS.length) {
   console.error('Faltan DISCORD_TOKEN o GROQ_API_KEY en las variables de entorno.');
   process.exit(1);
+}
+console.log(`Groq: ${GROQ_KEYS.length} key(s) cargadas como respaldo.`);
+let keyIndex = 0;
+let blockedUntil = GROQ_KEYS.map(() => 0);
+function getKey() {
+  for (let i = 0; i < GROQ_KEYS.length; i++) {
+    const idx = (keyIndex + i) % GROQ_KEYS.length;
+    if (Date.now() > blockedUntil[idx]) { keyIndex = idx; return GROQ_KEYS[idx]; }
+  }
+  return GROQ_KEYS[keyIndex];
+}
+function markBlocked(key) {
+  const idx = GROQ_KEYS.indexOf(key);
+  if (idx >= 0) blockedUntil[idx] = Date.now() + 60 * 60 * 1000;
+  keyIndex = (idx + 1) % GROQ_KEYS.length;
+}
+async function groqRequest(makeRequest) {
+  let lastError;
+  for (let i = 0; i < GROQ_KEYS.length; i++) {
+    const key = getKey();
+    try {
+      const r = await makeRequest(key);
+      if (r.status === 429 || r.status === 401) {
+        console.error(`Groq: key bloqueada (${r.status}), probando la siguiente...`);
+        markBlocked(key);
+        lastError = new Error(`Groq ${r.status}: ${await r.text()}`);
+        continue;
+      }
+      return r;
+    } catch (e) { lastError = e; markBlocked(key); }
+  }
+  throw lastError || new Error('Groq: no hay keys disponibles');
 }
 
 const STT_MODEL = process.env.STT_MODEL || 'whisper-large-v3-turbo';
@@ -87,15 +119,13 @@ function wav(pcm) {
 
 // ---------- Groq ----------
 async function transcribe(mono) {
-  const form = new FormData();
-  form.append('file', new Blob([wav(mono)], { type: 'audio/wav' }), 'audio.wav');
-  form.append('model', STT_MODEL);
-  form.append('response_format', 'verbose_json');
-  form.append('temperature', '0');
-  const r = await fetch(`${GROQ}/audio/transcriptions`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${GROQ_KEY}` },
-    body: form,
+  const r = await groqRequest((key) => {
+    const form = new FormData();
+    form.append('file', new Blob([wav(mono)], { type: 'audio/wav' }), 'audio.wav');
+    form.append('model', STT_MODEL);
+    form.append('response_format', 'verbose_json');
+    form.append('temperature', '0');
+    return fetch(`${GROQ}/audio/transcriptions`, { method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: form });
   });
   if (!r.ok) throw new Error(`STT ${r.status}: ${await r.text()}`);
   const j = await r.json();
@@ -103,27 +133,7 @@ async function transcribe(mono) {
 }
 
 async function translate(text, target) {
-  const r = await fetch(`${GROQ}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${GROQ_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: LLM_MODEL,
-      temperature: 0,
-      messages: [
-        {
-          role: 'system',
-          content:
-            `Eres un traductor. Traduce el texto del usuario al idioma: ${target}. ` +
-            'Responde SOLO con la traducción, sin comentarios. ' +
-            'Si ya está en ese idioma, devuélvelo igual.',
-        },
-        { role: 'user', content: text },
-      ],
-    }),
-  });
+  const r = await groqRequest((key) => fetch(`${GROQ}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: LLM_MODEL, temperature: 0, messages: [ { role: 'system', content: `Eres un traductor. Traduce el texto del usuario al idioma: ${target}. ` + 'Responde SOLO con la traducción, sin comentarios. ' + 'Si ya está en ese idioma, devuélvelo igual.' }, { role: 'user', content: text } ] }) }));
   if (!r.ok) throw new Error(`LLM ${r.status}: ${await r.text()}`);
   const j = await r.json();
   return j.choices[0].message.content.trim();
@@ -213,19 +223,7 @@ function transcriptSummary(session) {
 
 async function speak(text, session) {
   if (session.player.state.status === AudioPlayerStatus.Playing || session.player.state.status === AudioPlayerStatus.Buffering) return;
-  const r = await fetch(`${GROQ}/audio/speech`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${GROQ_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: TTS_MODEL,
-      input: text.slice(0, 400),
-      voice: TTS_VOICE,
-      response_format: 'wav',
-    }),
-  });
+  const r = await groqRequest((key) => fetch(`${GROQ}/audio/speech`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: TTS_MODEL, input: text.slice(0, 400), voice: TTS_VOICE, response_format: 'wav' }) }));
   if (!r.ok) {
     console.error(`TTS ${r.status}`);
     return;
