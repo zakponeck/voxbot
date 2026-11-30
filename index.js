@@ -66,8 +66,8 @@ async function groqRequest(makeRequest) {
 const STT_MODEL = process.env.STT_MODEL || 'whisper-large-v3-turbo';
 const LLM_MODELS = [...new Set([process.env.LLM_MODEL || 'openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b'])]; // Rotación de modelos LLM, en orden: ante 429 o 404 de Groq, translate() prueba el siguiente modelo con las mismas keys.
 const DEFAULT_TARGET = process.env.DEFAULT_TARGET || 'español';
-const TTS_MODEL = process.env.TTS_MODEL || 'playai-tts';
-const TTS_VOICE = process.env.TTS_VOICE || 'Fritz-PlayAI';
+const TTS_MODEL = process.env.TTS_MODEL || 'canopylabs/orpheus-v1-english';
+const TTS_VOICE = process.env.TTS_VOICE || 'autumn';
 
 const SILENCE_MS = 900;
 const MIN_SECONDS = 0.6;
@@ -350,8 +350,8 @@ function transcriptSummary(session) {
 
 async function speak(text, session) {
   if (session.player.state.status === AudioPlayerStatus.Playing || session.player.state.status === AudioPlayerStatus.Buffering) return;
-  const r = await groqRequest((key) => fetch(`${GROQ}/audio/speech`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: TTS_MODEL, input: text.slice(0, 400), voice: TTS_VOICE, response_format: 'wav' }) }));
-  if (!r.ok) { console.error(`TTS ${r.status}`); return; }
+  const r = await groqRequest((key) => fetch(`${GROQ}/audio/speech`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: TTS_MODEL, input: text.slice(0, 200), voice: TTS_VOICE, response_format: 'wav' }) }));
+  if (!r.ok) { console.error(`TTS ${r.status}: ${await r.text()}`); return; }
   const buffer = Buffer.from(await r.arrayBuffer());
   const resource = createAudioResource(Readable.from(buffer));
   session.player.play(resource);
