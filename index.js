@@ -7,6 +7,7 @@ import {
   Events,
   GatewayIntentBits,
   SlashCommandBuilder,
+  AttachmentBuilder,
 } from 'discord.js';
 import {
   joinVoiceChannel,
@@ -137,6 +138,7 @@ async function handleChunk(pcm, userId, guildId, session) {
     guild.members.cache.get(userId) || (await guild.members.fetch(userId).catch(() => null));
   const name = member?.displayName || userId;
   await session.textChannel.send(`**${name}** (${lang}): ${text}\n> ${translated}`);
+  session.transcript.push({ time: new Date(), name, lang, text, translated });
 }
 
 function listen(connection, userId, guildId, session) {
@@ -184,6 +186,22 @@ function listen(connection, userId, guildId, session) {
     done();
   });
   opus.pipe(decoder);
+}
+
+function transcriptText(session) {
+  return session.transcript.map((l) => `[${l.time.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })}] ${l.name} (${l.lang}): ${l.text} > ${l.translated}`).join('\n');
+}
+function transcriptSummary(session) {
+  const counts = new Map();
+  for (const l of session.transcript) counts.set(l.name, (counts.get(l.name) || 0) + 1);
+  const start = session.startedAt.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' });
+  const end = new Date().toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' });
+  const lines = [`**Transcripción de la sesión** (${start} - ${end}, ${session.transcript.length} líneas)`];
+  for (const [name, n] of counts) {
+    const said = session.transcript.filter((l) => l.name === name).map((l) => l.translated).join(' | ');
+    lines.push(`**${name}** (${n}): ${said.slice(0, 500)}${said.length > 500 ? '…' : ''}`);
+  }
+  return lines.join('\n');
 }
 
 // ---------- Discord ----------
@@ -236,10 +254,20 @@ client.on(Events.InteractionCreate, async (i) => {
     const conn = getVoiceConnection(i.guildId);
     if (!conn) return i.reply({ content: 'No estoy en un canal de voz.', ephemeral: true });
     const s = sessions.get(i.guildId);
+    await i.deferReply();
+    if (s && s.transcript.length) {
+      const file = new AttachmentBuilder(Buffer.from(transcriptText(s), 'utf-8'), { name: 'voxbot-transcripcion.txt' });
+      await s.textChannel.send({ content: transcriptSummary(s).slice(0, 1900), files: [file] });
+    }
     if (s) conn.receiver.speaking.off('start', s.onSpeak);
     sessions.delete(i.guildId);
     conn.destroy();
-    return i.reply('Listo, salí del canal.');
+    if (s && s.transcript.length) {
+      await i.editReply('Listo, salí del canal. Transcripción guardada arriba.');
+    } else {
+      await i.editReply('Listo, salí del canal.');
+    }
+    return;
   }
 
   if (i.commandName === 'join') {
@@ -260,7 +288,7 @@ client.on(Events.InteractionCreate, async (i) => {
       });
       await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
 
-      const session = { textChannel: i.channel, active: new Set(), onSpeak: null };
+      const session = { textChannel: i.channel, active: new Set(), onSpeak: null, transcript: [], startedAt: new Date() };
       session.onSpeak = (userId) => listen(connection, userId, i.guildId, session);
       connection.receiver.speaking.on('start', session.onSpeak);
       sessions.set(i.guildId, session);
