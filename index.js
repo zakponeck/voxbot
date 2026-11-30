@@ -7,6 +7,8 @@ import {
   Client,
   Events,
   GatewayIntentBits,
+  InteractionContextType,
+  Partials,
   SlashCommandBuilder,
   AttachmentBuilder,
 } from 'discord.js';
@@ -67,21 +69,57 @@ const DEFAULT_TARGET = process.env.DEFAULT_TARGET || 'español';
 const TTS_MODEL = process.env.TTS_MODEL || 'playai-tts';
 const TTS_VOICE = process.env.TTS_VOICE || 'Fritz-PlayAI';
 
-const SILENCE_MS = 900;          // silencio que cierra una frase
-const MIN_SECONDS = 0.6;         // fragmentos más cortos se descartan
-const MAX_SECONDS = 12;          // si alguien habla sin parar, se corta cada 12 s
-const ENERGY_GATE = 350;         // volumen medio mínimo (evita alucinaciones con ruido)
+const SILENCE_MS = 900;
+const MIN_SECONDS = 0.6;
+const MAX_SECONDS = 12;
+const ENERGY_GATE = 350;
 const MAX_BYTES = MAX_SECONDS * 48000 * 2 * 2; // PCM 48 kHz estéreo 16 bits
 
 const GROQ = 'https://api.groq.com/openai/v1';
-const targets = new Map();  // guildId -> idioma destino
+const targets = new Map(); // guildId -> idioma destino general
+const personalTargets = new Map(); // userId -> idioma destino personal (en memoria; se pierde al reiniciar)
 const sessions = new Map(); // guildId -> { textChannel, voiceChannel, voiceChannelId, adapterCreator, active:Set, onSpeak, transcript, startedAt, voiceOn, player, leaving, reconnecting }
 // Reconexión automática de voz: esperas crecientes entre intentos (2s, 5s, 10s, 20s, 30s), hasta 5 intentos.
 const RECONNECT_DELAYS_MS = [2000, 5000, 10000, 20000, 30000];
 
+// ---------- idioma por persona ----------
+// Cada usuario puede elegir su idioma con /mi-idioma o con un DM a VoxBot con el
+// nombre del idioma. Se guarda en memoria por ID de usuario. No cambia el idioma
+// general (/idioma) ni corta la sesión de voz. Si el idioma personal es igual al
+// general, no se envía duplicado por DM.
+const LANGUAGE_CHOICES = [
+  { name: 'español', value: 'español' },
+  { name: 'inglés', value: 'inglés' },
+  { name: 'polaco', value: 'polaco' },
+  { name: 'francés', value: 'francés' },
+  { name: 'alemán', value: 'alemán' },
+  { name: 'italiano', value: 'italiano' },
+  { name: 'portugués', value: 'portugués' },
+  { name: 'japonés', value: 'japonés' },
+  { name: 'chino', value: 'chino' },
+  { name: 'coreano', value: 'coreano' },
+  { name: 'ruso', value: 'ruso' },
+];
+const LANGUAGE_ALIASES = {
+  espanol: 'español', spanish: 'español', es: 'español',
+  ingles: 'inglés', english: 'inglés', en: 'inglés',
+  polaco: 'polaco', polish: 'polaco', pl: 'polaco',
+  frances: 'francés', french: 'francés', fr: 'francés',
+  aleman: 'alemán', german: 'alemán', deutsch: 'alemán', de: 'alemán',
+  italiano: 'italiano', italian: 'italiano', it: 'italiano',
+  portugues: 'portugués', portuguese: 'portugués', pt: 'portugués',
+  japones: 'japonés', japanese: 'japonés', ja: 'japonés',
+  chino: 'chino', chinese: 'chino', mandarin: 'chino', zh: 'chino',
+  coreano: 'coreano', korean: 'coreano', ko: 'coreano',
+  ruso: 'ruso', russian: 'ruso', ru: 'ruso',
+};
+function parsePersonalLanguage(input) {
+  const key = (input || '').trim().toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  return LANGUAGE_ALIASES[key] || null;
+}
+
 // ---------- audio ----------
 function toMono16k(pcm) {
-  // s16le estéreo 48 kHz -> s16le mono 16 kHz (toma 1 de cada 3 muestras)
   const outFrames = Math.floor(pcm.length / 4 / 3);
   const out = Buffer.alloc(outFrames * 2);
   for (let i = 0; i < outFrames; i++) {
@@ -108,10 +146,10 @@ function wav(pcm) {
   h.write('WAVE', 8);
   h.write('fmt ', 12);
   h.writeUInt32LE(16, 16);
-  h.writeUInt16LE(1, 20);      // PCM
-  h.writeUInt16LE(1, 22);      // mono
-  h.writeUInt32LE(16000, 24);  // sample rate
-  h.writeUInt32LE(32000, 28);  // byte rate
+  h.writeUInt16LE(1, 20);
+  h.writeUInt16LE(1, 22);
+  h.writeUInt32LE(16000, 24);
+  h.writeUInt32LE(32000, 28);
   h.writeUInt16LE(2, 32);
   h.writeUInt16LE(16, 34);
   h.write('data', 36);
@@ -134,10 +172,21 @@ async function transcribe(mono) {
   return { text: (j.text || '').trim(), lang: j.language || '?' };
 }
 
-async function translate(text, target) { let lastError; for (const model of LLM_MODELS) { try { // Ante 429 o 404 de Groq se prueba el siguiente modelo; solo la frase en curso tarda unos segundos más.
-  const r = await groqRequest((key) => fetch(`${GROQ}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, temperature: 0, ...(model.startsWith('openai/gpt-oss-') ? { max_completion_tokens: 1024, reasoning_effort: 'low' } : {}), messages: [ { role: 'system', content: `Eres un traductor. Traduce el texto del usuario al idioma: ${target}. ` + 'Responde SOLO con la traducción, sin comentarios. ' + 'Si ya está en ese idioma, devuélvelo igual.' }, { role: 'user', content: text } ] }) }));
-  if (r.ok) { const j = await r.json(); return j.choices[0].message.content.trim(); } lastError = new Error(`LLM ${r.status}: ${await r.text()}`); if (r.status !== 429 && r.status !== 404) throw lastError; console.error(`[LLM] ${model} devolvió ${r.status}; probando el siguiente modelo...`);
-  } catch (e) { if (!/^(Groq|LLM) 429:/.test(e.message || '')) throw e; lastError = e; console.error(`[LLM] ${model} devolvió 429 en todas las keys; probando el siguiente modelo...`); } }
+async function translate(text, target) {
+  let lastError;
+  for (const model of LLM_MODELS) {
+    try {
+      const r = await groqRequest((key) => fetch(`${GROQ}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, temperature: 0, ...(model.startsWith('openai/gpt-oss-') ? { max_completion_tokens: 1024, reasoning_effort: 'low' } : {}), messages: [{ role: 'system', content: `Eres un traductor. Traduce el texto del usuario al idioma: ${target}. ` + 'Responde SOLO con la traducción, sin comentarios. ' + 'Si ya está en ese idioma, devuélvelo igual.' }, { role: 'user', content: text }] }) }));
+      if (r.ok) { const j = await r.json(); return j.choices[0].message.content.trim(); }
+      lastError = new Error(`LLM ${r.status}: ${await r.text()}`);
+      if (r.status !== 429 && r.status !== 404) throw lastError;
+      console.error(`[LLM] ${model} devolvió ${r.status}; probando el siguiente modelo...`);
+    } catch (e) {
+      if (!/^(Groq|LLM) 429:/.test(e.message || '')) throw e;
+      lastError = e;
+      console.error(`[LLM] ${model} devolvió 429 en todas las keys; probando el siguiente modelo...`);
+    }
+  }
   throw lastError || new Error('LLM: no hay modelos disponibles');
 }
 
@@ -146,41 +195,74 @@ async function handleChunk(pcm, userId, guildId, session) {
   const mono = toMono16k(pcm);
   if (mono.length / 32000 < MIN_SECONDS) return;
   if (meanAbs(mono) < ENERGY_GATE) return;
-
   const { text, lang } = await transcribe(mono);
   if (text.length < 2) return;
-
-  const translated = await translate(text, targets.get(guildId) || DEFAULT_TARGET);
+  const generalTarget = targets.get(guildId) || DEFAULT_TARGET;
+  const translated = await translate(text, generalTarget);
   const guild = session.textChannel.guild;
-  const member =
-    guild.members.cache.get(userId) || (await guild.members.fetch(userId).catch(() => null));
+  const member = guild.members.cache.get(userId) || (await guild.members.fetch(userId).catch(() => null));
   const name = member?.displayName || userId;
   await session.textChannel.send(`**${name}** (${lang}): ${text}\n> ${translated}`);
   session.transcript.push({ time: new Date(), name, lang, text, translated });
+  await sendPersonalTranslations({ text, lang, name, generalTarget, session, speakerId: userId }).catch((e) => console.error('Error enviando traducciones personales:', e.message));
   if (session.voiceOn) speak(translated, session).catch((e) => console.error('Error TTS:', e.message));
+}
+
+// Traducción personal por DM: a cada persona en el canal de voz que tenga idioma
+// personal configurado y distinto del general, se le envía la misma frase en SU
+// idioma por DM. Se traduce una sola vez por idioma aunque varias personas lo
+// compartan. Un fallo de DM o de traducción personal nunca corta la sesión ni
+// impide la traducción general ni la voz.
+async function sendPersonalTranslations({ text, lang, name, generalTarget, session, speakerId }) {
+  const recipientsByLanguage = new Map();
+  const addRecipient = (userId) => {
+    const personal = personalTargets.get(userId);
+    if (!personal || personal === generalTarget) return;
+    if (!recipientsByLanguage.has(personal)) recipientsByLanguage.set(personal, []);
+    const list = recipientsByLanguage.get(personal);
+    if (!list.includes(userId)) list.push(userId);
+  };
+  addRecipient(speakerId);
+  try {
+    const voiceChannel = await session.textChannel.guild.channels.fetch(session.voiceChannelId).catch(() => null);
+    const members = voiceChannel?.members;
+    if (members) for (const userId of members.keys()) addRecipient(userId);
+  } catch (e) {
+    console.error('No pude listar el canal de voz para traducciones personales:', e.message);
+  }
+  for (const [personal, userIds] of recipientsByLanguage) {
+    let translatedPersonal;
+    try {
+      translatedPersonal = await translate(text, personal);
+    } catch (e) {
+      console.error(`Traducción personal a ${personal} falló:`, e.message);
+      continue;
+    }
+    for (const userId of userIds) {
+      try {
+        const user = await client.users.fetch(userId);
+        await user.send(`**${name}** (${lang}): ${text}\n> ${translatedPersonal}`);
+      } catch (e) {
+        console.error(`No pude enviar DM personal (${personal}) a ${userId}:`, e.message);
+      }
+    }
+  }
 }
 
 function listen(connection, userId, guildId, session) {
   if (session.active.has(userId)) return;
   session.active.add(userId);
-
-  const opus = connection.receiver.subscribe(userId, {
-    end: { behavior: EndBehaviorType.AfterSilence, duration: SILENCE_MS },
-  });
+  const opus = connection.receiver.subscribe(userId, { end: { behavior: EndBehaviorType.AfterSilence, duration: SILENCE_MS } });
   const decoder = new prism.opus.Decoder({ rate: 48000, channels: 2, frameSize: 960 });
-
   let chunks = [];
   let bytes = 0;
   let closed = false;
-
   const flush = () => {
     if (!bytes) return;
     const pcm = Buffer.concat(chunks);
     chunks = [];
     bytes = 0;
-    handleChunk(pcm, userId, guildId, session).catch((e) =>
-      console.error('Error procesando audio:', e.message),
-    );
+    handleChunk(pcm, userId, guildId, session).catch((e) => console.error('Error procesando audio:', e.message));
   };
   const done = () => {
     if (closed) return;
@@ -188,30 +270,15 @@ function listen(connection, userId, guildId, session) {
     flush();
     session.active.delete(userId);
   };
-
-  decoder.on('data', (d) => {
-    chunks.push(d);
-    bytes += d.length;
-    if (bytes >= MAX_BYTES) flush();
-  });
+  decoder.on('data', (d) => { chunks.push(d); bytes += d.length; if (bytes >= MAX_BYTES) flush(); });
   decoder.on('end', done);
   decoder.on('close', done);
-  decoder.on('error', (e) => {
-    console.error('Decoder:', e.message);
-    done();
-  });
-  opus.on('error', (e) => {
-    console.error('Stream de voz:', e.message);
-    done();
-  });
+  decoder.on('error', (e) => { console.error('Decoder:', e.message); done(); });
+  opus.on('error', (e) => { console.error('Stream de voz:', e.message); done(); });
   opus.pipe(decoder);
 }
 
 // ---------- reconexión automática de voz ----------
-// Vuelve a conectar al mismo canal de voz sin borrar la sesión: se conservan
-// el canal de texto, el idioma destino (mapa `targets`), la voz on/off, la
-// transcripción acumulada, la hora de inicio y el conteo de líneas, porque
-// todo eso vive en `session` y solo se cambia la conexión de voz.
 function attachConnection(connection, guildId, session) {
   connection.subscribe(session.player);
   if (session.onSpeak) connection.receiver.speaking.off('start', session.onSpeak);
@@ -222,20 +289,16 @@ function attachConnection(connection, guildId, session) {
 }
 
 async function handleDisconnect(oldConnection, guildId, session) {
-  // Salida intencional (/leave) o sesión ya cerrada: no reconectar.
   if (session.leaving || session.reconnecting || sessions.get(guildId) !== session) return;
   session.reconnecting = true;
   try {
-    // A veces discord.js se recupera solo en unos segundos.
     await Promise.race([
       entersState(oldConnection, VoiceConnectionStatus.Signalling, 5_000),
       entersState(oldConnection, VoiceConnectionStatus.Connecting, 5_000),
     ]);
     session.reconnecting = false;
     return;
-  } catch {
-    // La conexión no se recuperó sola: reintentos manuales con espera creciente.
-  }
+  } catch {}
   for (let attempt = 0; attempt < RECONNECT_DELAYS_MS.length; attempt++) {
     if (session.leaving || sessions.get(guildId) !== session) { session.reconnecting = false; return; }
     const delay = RECONNECT_DELAYS_MS[attempt];
@@ -244,12 +307,7 @@ async function handleDisconnect(oldConnection, guildId, session) {
     if (session.leaving || sessions.get(guildId) !== session) { session.reconnecting = false; return; }
     let newConnection;
     try {
-      newConnection = joinVoiceChannel({
-        channelId: session.voiceChannelId,
-        guildId,
-        adapterCreator: session.adapterCreator,
-        selfDeaf: false,
-      });
+      newConnection = joinVoiceChannel({ channelId: session.voiceChannelId, guildId, adapterCreator: session.adapterCreator, selfDeaf: false });
       await entersState(newConnection, VoiceConnectionStatus.Ready, 20_000);
     } catch (e) {
       console.error(`VoxBot: reintento ${attempt + 1} falló:`, e.message);
@@ -263,7 +321,6 @@ async function handleDisconnect(oldConnection, guildId, session) {
     console.log(`VoxBot: reconectado al canal de voz (intento ${attempt + 1}).`);
     return;
   }
-  // Sin éxito tras todos los intentos: se borra la sesión como antes y se avisa en el canal de texto.
   session.reconnecting = false;
   sessions.delete(guildId);
   try { oldConnection.destroy(); } catch {}
@@ -294,10 +351,7 @@ function transcriptSummary(session) {
 async function speak(text, session) {
   if (session.player.state.status === AudioPlayerStatus.Playing || session.player.state.status === AudioPlayerStatus.Buffering) return;
   const r = await groqRequest((key) => fetch(`${GROQ}/audio/speech`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: TTS_MODEL, input: text.slice(0, 400), voice: TTS_VOICE, response_format: 'wav' }) }));
-  if (!r.ok) {
-    console.error(`TTS ${r.status}`);
-    return;
-  }
+  if (!r.ok) { console.error(`TTS ${r.status}`); return; }
   const buffer = Buffer.from(await r.arrayBuffer());
   const resource = createAudioResource(Readable.from(buffer));
   session.player.play(resource);
@@ -305,48 +359,17 @@ async function speak(text, session) {
 
 // ---------- Discord ----------
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.DirectMessages, GatewayIntentBits.MessageContent],
+  partials: [Partials.Channel],
 });
 
 const commands = [
-  new SlashCommandBuilder()
-    .setName('join')
-    .setDescription('Entra a tu canal de voz y traduce lo que se hable'),
-  new SlashCommandBuilder()
-    .setName('idioma')
-    .setDescription('Cambia el idioma destino (ej. español, English, français)')
-    .addStringOption((o) =>
-      o.setName('idioma').setDescription('Idioma destino').setRequired(true)
-                       .addChoices(
-                         { name: 'español', value: 'español' },
-                         { name: 'inglés', value: 'inglés' },
-                         { name: 'polaco', value: 'polaco' },
-                         { name: 'francés', value: 'francés' },
-                         { name: 'alemán', value: 'alemán' },
-                         { name: 'italiano', value: 'italiano' },
-                         { name: 'portugués', value: 'portugués' },
-                         { name: 'japonés', value: 'japonés' },
-                         { name: 'chino', value: 'chino' },
-                         { name: 'coreano', value: 'coreano' },
-                         { name: 'ruso', value: 'ruso' },
-                      ),
-    ),
-  new SlashCommandBuilder()
-    .setName('voz')
-    .setDescription('Activa o apaga que el bot hable las traducciones en voz')
-    .addStringOption((o) =>
-      o.setName('estado').setDescription('Activa o apaga la voz').setRequired(true)
-        .addChoices(
-          { name: 'on', value: 'on' },
-          { name: 'off', value: 'off' },
-        ),
-    ),
-  new SlashCommandBuilder()
-    .setName('leave')
-    .setDescription('Detiene la traducción y sale del canal de voz'),
-  new SlashCommandBuilder()
-    .setName('estado')
-    .setDescription('Muestra si estoy en voz, idioma, líneas traducidas y keys de Groq'),
+  new SlashCommandBuilder().setName('join').setDescription('Entra a tu canal de voz y traduce lo que se hable'),
+  new SlashCommandBuilder().setName('idioma').setDescription('Cambia el idioma destino (ej. español, English, français)').addStringOption((o) => o.setName('idioma').setDescription('Idioma destino').setRequired(true).addChoices(...LANGUAGE_CHOICES)),
+  new SlashCommandBuilder().setName('mi-idioma').setDescription('Guarda tu idioma personal: te enviaré por DM la traducción en ese idioma').addStringOption((o) => o.setName('idioma').setDescription('Tu idioma personal').setRequired(true).addChoices(...LANGUAGE_CHOICES)).setContexts(InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel),
+  new SlashCommandBuilder().setName('voz').setDescription('Activa o apaga que el bot hable las traducciones en voz').addStringOption((o) => o.setName('estado').setDescription('Activa o apaga la voz').setRequired(true).addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' })),
+  new SlashCommandBuilder().setName('leave').setDescription('Detiene la traducción y sale del canal de voz'),
+  new SlashCommandBuilder().setName('estado').setDescription('Muestra si estoy en voz, idioma, líneas traducidas y keys de Groq'),
 ].map((c) => c.toJSON());
 
 client.once(Events.ClientReady, async (c) => {
@@ -354,29 +377,49 @@ client.once(Events.ClientReady, async (c) => {
   await c.application.commands.set(commands);
 });
 
-client.on(Events.InteractionCreate, async (i) => {
-  if (!i.isChatInputCommand() || !i.guild) return;
+// DM con el idioma: en un DM, manda solo el nombre del idioma (ej. "inglés").
+// "quitar" borra tu idioma personal. Requiere el intent MessageContent activado
+// en el portal de Discord para que el bot reciba el texto de los DM.
+client.on(Events.MessageCreate, async (msg) => {
+  if (msg.author.bot || msg.guild) return;
+  const raw = (msg.content || '').trim();
+  if (!raw) return;
+  const key = raw.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  if (['quitar', 'ninguno', 'borrar', 'off', 'sin idioma'].includes(key)) {
+    personalTargets.delete(msg.author.id);
+    await msg.reply('Quité tu idioma personal. Ahora solo recibirás la traducción general del canal.').catch(() => {});
+    return;
+  }
+  const idioma = parsePersonalLanguage(raw);
+  if (!idioma) {
+    await msg.reply('No reconocí ese idioma. Mándame uno de estos: español, inglés, polaco, francés, alemán, italiano, portugués, japonés, chino, coreano o ruso. También puedes usar /mi-idioma.').catch(() => {});
+    return;
+  }
+  personalTargets.set(msg.author.id, idioma);
+  await msg.reply(`Tu idioma personal: **${idioma}**. Cuando esté en voz, además de la traducción general en el canal, te enviaré por DM la traducción en **${idioma}**. Si es igual al idioma general, no recibirás duplicado.`).catch(() => {});
+});
 
+client.on(Events.InteractionCreate, async (i) => {
+  if (!i.isChatInputCommand()) return;
+  if (i.commandName === 'mi-idioma') {
+    const idioma = i.options.getString('idioma', true);
+    personalTargets.set(i.user.id, idioma);
+    return i.reply({ content: `Tu idioma personal: **${idioma}**. Cuando esté en voz, además de la traducción general en el canal, te enviaré por DM la traducción en **${idioma}**. Si es igual al idioma general, no recibirás duplicado. Puedes cambiarlo cuando quieras con /mi-idioma o mandándome un DM con otro idioma.`, ephemeral: Boolean(i.guildId) });
+  }
+  if (!i.guild) return;
   if (i.commandName === 'idioma') {
     targets.set(i.guildId, i.options.getString('idioma', true));
     return i.reply(`Idioma destino: **${targets.get(i.guildId)}**`);
   }
-
   if (i.commandName === 'voz') {
     const session = sessions.get(i.guildId);
-    if (!session) {
-      return i.reply({ content: 'Primero usa /join para entrar a un canal de voz.', ephemeral: true });
-    }
+    if (!session) return i.reply({ content: 'Primero usa /join para entrar a un canal de voz.', ephemeral: true });
     const estado = i.options.getString('estado', true);
-    if (estado === 'on') {
-      session.voiceOn = true;
-      return i.reply('Voz activada: ahora hablaré las traducciones.');
-    }
+    if (estado === 'on') { session.voiceOn = true; return i.reply('Voz activada: ahora hablaré las traducciones.'); }
     session.voiceOn = false;
     session.player.stop();
     return i.reply('Voz desactivada.');
   }
-
   if (i.commandName === 'leave') {
     const conn = getVoiceConnection(i.guildId);
     if (!conn) return i.reply({ content: 'No estoy en un canal de voz.', ephemeral: true });
@@ -386,54 +429,37 @@ client.on(Events.InteractionCreate, async (i) => {
       const file = new AttachmentBuilder(Buffer.from(transcriptText(s), 'utf-8'), { name: 'voxbot-transcripcion.txt' });
       await s.textChannel.send({ content: transcriptSummary(s).slice(0, 1900), files: [file] });
     }
-    if (s) s.leaving = true; // Salida intencional: la reconexión automática no debe activarse.
+    if (s) s.leaving = true;
     if (s) conn.receiver.speaking.off('start', s.onSpeak);
     sessions.delete(i.guildId);
     s?.player?.stop?.();
     conn.destroy();
-    if (s && s.transcript.length) {
-      await i.editReply('Listo, salí del canal. Transcripción guardada arriba.');
-    } else {
-      await i.editReply('Listo, salí del canal.');
-    }
+    if (s && s.transcript.length) { await i.editReply('Listo, salí del canal. Transcripción guardada arriba.'); } else { await i.editReply('Listo, salí del canal.'); }
     return;
   }
-
   if (i.commandName === 'estado') {
     const session = sessions.get(i.guildId);
     const target = targets.get(i.guildId) || DEFAULT_TARGET;
+    const personal = personalTargets.get(i.user.id);
+    const personalLine = `Tu idioma personal: **${personal || 'sin configurar (usa /mi-idioma o mándame un DM)'}**`;
     const keys = GROQ_KEYS.length;
-    if (!session) return i.reply({ content: `No estoy en un canal de voz.\nIdioma destino: **${target}**\nVoz: off\nKeys de Groq cargadas: ${keys}`, ephemeral: true });
+    if (!session) return i.reply({ content: `No estoy en un canal de voz.\nIdioma destino: **${target}**\n${personalLine}\nVoz: off\nKeys de Groq cargadas: ${keys}`, ephemeral: true });
     const mins = Math.floor((Date.now() - session.startedAt.getTime()) / 60000);
     const speakers = new Set(session.transcript.map((l) => l.name)).size;
-    return i.reply({ content: `En voz: **${session.voiceChannel || 'sí'}**\nIdioma destino: **${target}**\nVoz: ${session.voiceOn ? 'on' : 'off'}\nSesión: ${mins} min (desde ${session.startedAt.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })})\nLíneas traducidas: ${session.transcript.length}\nPersonas que han hablado: ${speakers}\nKeys de Groq cargadas: ${keys}`, ephemeral: true });
+    return i.reply({ content: `En voz: **${session.voiceChannel || 'sí'}**\nIdioma destino: **${target}**\n${personalLine}\nVoz: ${session.voiceOn ? 'on' : 'off'}\nSesión: ${mins} min (desde ${session.startedAt.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })})\nLíneas traducidas: ${session.transcript.length}\nPersonas que han hablado: ${speakers}\nKeys de Groq cargadas: ${keys}`, ephemeral: true });
   }
-
   if (i.commandName === 'join') {
     const channel = i.member?.voice?.channel;
-    if (!channel) {
-      return i.reply({ content: 'Primero entra a un canal de voz.', ephemeral: true });
-    }
-    if (sessions.has(i.guildId)) {
-      return i.reply({ content: 'Ya estoy traduciendo aquí.', ephemeral: true });
-    }
+    if (!channel) return i.reply({ content: 'Primero entra a un canal de voz.', ephemeral: true });
+    if (sessions.has(i.guildId)) return i.reply({ content: 'Ya estoy traduciendo aquí.', ephemeral: true });
     await i.deferReply();
     try {
-      const connection = joinVoiceChannel({
-        channelId: channel.id,
-        guildId: i.guildId,
-        adapterCreator: i.guild.voiceAdapterCreator,
-        selfDeaf: false,
-      });
+      const connection = joinVoiceChannel({ channelId: channel.id, guildId: i.guildId, adapterCreator: i.guild.voiceAdapterCreator, selfDeaf: false });
       await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
-
       const session = { textChannel: i.channel, voiceChannel: channel.name, voiceChannelId: channel.id, adapterCreator: i.guild.voiceAdapterCreator, active: new Set(), onSpeak: null, transcript: [], startedAt: new Date(), voiceOn: false, player: createAudioPlayer(), leaving: false, reconnecting: false };
       sessions.set(i.guildId, session);
       attachConnection(connection, i.guildId, session);
-
-      await i.editReply(
-        `Escuchando. Traduzco a **${targets.get(i.guildId) || DEFAULT_TARGET}** en este canal. Cambia con /idioma.`,
-      );
+      await i.editReply(`Escuchando. Traduzco a **${targets.get(i.guildId) || DEFAULT_TARGET}** en este canal. Cambia con /idioma. Si configuraste tu idioma personal con /mi-idioma o por DM, también te llegará por DM en ese idioma.`);
     } catch (e) {
       console.error('No pude unirme a voz:', e);
       getVoiceConnection(i.guildId)?.destroy();
@@ -443,8 +469,6 @@ client.on(Events.InteractionCreate, async (i) => {
 });
 
 // Servidor mínimo para Render + UptimeRobot
-http
-  .createServer((_, res) => res.end('ok'))
-  .listen(Number(process.env.PORT) || 8080);
+http.createServer((_, res) => res.end('ok')).listen(Number(process.env.PORT) || 8080);
 
 client.login(TOKEN);
