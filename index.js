@@ -75,7 +75,9 @@ const MAX_BYTES = MAX_SECONDS * 48000 * 2 * 2; // PCM 48 kHz estéreo 16 bits
 
 const GROQ = 'https://api.groq.com/openai/v1';
 const targets = new Map();  // guildId -> idioma destino
-const sessions = new Map(); // guildId -> { textChannel, active:Set, onSpeak }
+const sessions = new Map(); // guildId -> { textChannel, voiceChannel, voiceChannelId, adapterCreator, active:Set, onSpeak, transcript, startedAt, voiceOn, player, leaving, reconnecting }
+// Reconexión automática de voz: esperas crecientes entre intentos (2s, 5s, 10s, 20s, 30s), hasta 5 intentos.
+const RECONNECT_DELAYS_MS = [2000, 5000, 10000, 20000, 30000];
 
 // ---------- audio ----------
 function toMono16k(pcm) {
@@ -205,6 +207,74 @@ function listen(connection, userId, guildId, session) {
   opus.pipe(decoder);
 }
 
+// ---------- reconexión automática de voz ----------
+// Vuelve a conectar al mismo canal de voz sin borrar la sesión: se conservan
+// el canal de texto, el idioma destino (mapa `targets`), la voz on/off, la
+// transcripción acumulada, la hora de inicio y el conteo de líneas, porque
+// todo eso vive en `session` y solo se cambia la conexión de voz.
+function attachConnection(connection, guildId, session) {
+  connection.subscribe(session.player);
+  if (session.onSpeak) connection.receiver.speaking.off('start', session.onSpeak);
+  session.onSpeak = (userId) => listen(connection, userId, guildId, session);
+  connection.receiver.speaking.on('start', session.onSpeak);
+  connection.on(VoiceConnectionStatus.Disconnected, () => handleDisconnect(connection, guildId, session));
+  session.connection = connection;
+}
+
+async function handleDisconnect(oldConnection, guildId, session) {
+  // Salida intencional (/leave) o sesión ya cerrada: no reconectar.
+  if (session.leaving || session.reconnecting || sessions.get(guildId) !== session) return;
+  session.reconnecting = true;
+  try {
+    // A veces discord.js se recupera solo en unos segundos.
+    await Promise.race([
+      entersState(oldConnection, VoiceConnectionStatus.Signalling, 5_000),
+      entersState(oldConnection, VoiceConnectionStatus.Connecting, 5_000),
+    ]);
+    session.reconnecting = false;
+    return;
+  } catch {
+    // La conexión no se recuperó sola: reintentos manuales con espera creciente.
+  }
+  for (let attempt = 0; attempt < RECONNECT_DELAYS_MS.length; attempt++) {
+    if (session.leaving || sessions.get(guildId) !== session) { session.reconnecting = false; return; }
+    const delay = RECONNECT_DELAYS_MS[attempt];
+    console.log(`VoxBot: conexión de voz caída, reintento ${attempt + 1}/${RECONNECT_DELAYS_MS.length} en ${delay / 1000}s...`);
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    if (session.leaving || sessions.get(guildId) !== session) { session.reconnecting = false; return; }
+    let newConnection;
+    try {
+      newConnection = joinVoiceChannel({
+        channelId: session.voiceChannelId,
+        guildId,
+        adapterCreator: session.adapterCreator,
+        selfDeaf: false,
+      });
+      await entersState(newConnection, VoiceConnectionStatus.Ready, 20_000);
+    } catch (e) {
+      console.error(`VoxBot: reintento ${attempt + 1} falló:`, e.message);
+      try { newConnection?.destroy(); } catch {}
+      continue;
+    }
+    try { oldConnection.receiver.speaking.off('start', session.onSpeak); } catch {}
+    try { oldConnection.destroy(); } catch {}
+    attachConnection(newConnection, guildId, session);
+    session.reconnecting = false;
+    console.log(`VoxBot: reconectado al canal de voz (intento ${attempt + 1}).`);
+    return;
+  }
+  // Sin éxito tras todos los intentos: se borra la sesión como antes y se avisa en el canal de texto.
+  session.reconnecting = false;
+  sessions.delete(guildId);
+  try { oldConnection.destroy(); } catch {}
+  try { session.player?.stop?.(); } catch {}
+  try {
+    await session.textChannel.send('Me desconecté del canal de voz después de varios intentos de reconexión. Usa /join para volver a entrar.');
+  } catch (e) {
+    console.error('VoxBot: no pude avisar de la desconexión en el canal de texto:', e.message);
+  }
+}
+
 function transcriptText(session) {
   return session.transcript.map((l) => `[${l.time.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })}] ${l.name} (${l.lang}): ${l.text} > ${l.translated}`).join('\n');
 }
@@ -316,6 +386,7 @@ client.on(Events.InteractionCreate, async (i) => {
       const file = new AttachmentBuilder(Buffer.from(transcriptText(s), 'utf-8'), { name: 'voxbot-transcripcion.txt' });
       await s.textChannel.send({ content: transcriptSummary(s).slice(0, 1900), files: [file] });
     }
+    if (s) s.leaving = true; // Salida intencional: la reconexión automática no debe activarse.
     if (s) conn.receiver.speaking.off('start', s.onSpeak);
     sessions.delete(i.guildId);
     s?.player?.stop?.();
@@ -356,23 +427,9 @@ client.on(Events.InteractionCreate, async (i) => {
       });
       await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
 
-      const session = { textChannel: i.channel, voiceChannel: channel.name, active: new Set(), onSpeak: null, transcript: [], startedAt: new Date(), voiceOn: false, player: createAudioPlayer() };
-      connection.subscribe(session.player);
-      session.onSpeak = (userId) => listen(connection, userId, i.guildId, session);
-      connection.receiver.speaking.on('start', session.onSpeak);
+      const session = { textChannel: i.channel, voiceChannel: channel.name, voiceChannelId: channel.id, adapterCreator: i.guild.voiceAdapterCreator, active: new Set(), onSpeak: null, transcript: [], startedAt: new Date(), voiceOn: false, player: createAudioPlayer(), leaving: false, reconnecting: false };
       sessions.set(i.guildId, session);
-
-      connection.on(VoiceConnectionStatus.Disconnected, async () => {
-        try {
-          await Promise.race([
-            entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
-            entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
-          ]);
-        } catch {
-          sessions.delete(i.guildId);
-          connection.destroy();
-        }
-      });
+      attachConnection(connection, i.guildId, session);
 
       await i.editReply(
         `Escuchando. Traduzco a **${targets.get(i.guildId) || DEFAULT_TARGET}** en este canal. Cambia con /idioma.`,
