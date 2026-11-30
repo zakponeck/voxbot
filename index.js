@@ -2,6 +2,7 @@
 // Flujo: voz -> Groq Whisper (transcripción) -> Groq LLM (traducción) -> canal de texto.
 import 'dotenv/config';
 import http from 'node:http';
+import { Readable } from 'node:stream';
 import {
   Client,
   Events,
@@ -15,6 +16,9 @@ import {
   entersState,
   VoiceConnectionStatus,
   EndBehaviorType,
+  createAudioPlayer,
+  createAudioResource,
+  AudioPlayerStatus,
 } from '@discordjs/voice';
 import prism from 'prism-media';
 
@@ -28,6 +32,8 @@ if (!TOKEN || !GROQ_KEY) {
 const STT_MODEL = process.env.STT_MODEL || 'whisper-large-v3-turbo';
 const LLM_MODEL = process.env.LLM_MODEL || 'llama-3.1-8b-instant';
 const DEFAULT_TARGET = process.env.DEFAULT_TARGET || 'español';
+const TTS_MODEL = process.env.TTS_MODEL || 'playai-tts';
+const TTS_VOICE = process.env.TTS_VOICE || 'Fritz-PlayAI';
 
 const SILENCE_MS = 900;          // silencio que cierra una frase
 const MIN_SECONDS = 0.6;         // fragmentos más cortos se descartan
@@ -139,6 +145,7 @@ async function handleChunk(pcm, userId, guildId, session) {
   const name = member?.displayName || userId;
   await session.textChannel.send(`**${name}** (${lang}): ${text}\n> ${translated}`);
   session.transcript.push({ time: new Date(), name, lang, text, translated });
+  if (session.voiceOn) speak(translated, session).catch((e) => console.error('Error TTS:', e.message));
 }
 
 function listen(connection, userId, guildId, session) {
@@ -204,6 +211,30 @@ function transcriptSummary(session) {
   return lines.join('\n');
 }
 
+async function speak(text, session) {
+  if (session.player.state.status === AudioPlayerStatus.Playing || session.player.state.status === AudioPlayerStatus.Buffering) return;
+  const r = await fetch(`${GROQ}/audio/speech`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${GROQ_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: TTS_MODEL,
+      input: text.slice(0, 400),
+      voice: TTS_VOICE,
+      response_format: 'wav',
+    }),
+  });
+  if (!r.ok) {
+    console.error(`TTS ${r.status}`);
+    return;
+  }
+  const buffer = Buffer.from(await r.arrayBuffer());
+  const resource = createAudioResource(Readable.from(buffer));
+  session.player.play(resource);
+}
+
 // ---------- Discord ----------
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
@@ -233,6 +264,16 @@ const commands = [
                       ),
     ),
   new SlashCommandBuilder()
+    .setName('voz')
+    .setDescription('Activa o apaga que el bot hable las traducciones en voz')
+    .addStringOption((o) =>
+      o.setName('estado').setDescription('Activa o apaga la voz').setRequired(true)
+        .addChoices(
+          { name: 'on', value: 'on' },
+          { name: 'off', value: 'off' },
+        ),
+    ),
+  new SlashCommandBuilder()
     .setName('leave')
     .setDescription('Detiene la traducción y sale del canal de voz'),
 ].map((c) => c.toJSON());
@@ -250,6 +291,21 @@ client.on(Events.InteractionCreate, async (i) => {
     return i.reply(`Idioma destino: **${targets.get(i.guildId)}**`);
   }
 
+  if (i.commandName === 'voz') {
+    const session = sessions.get(i.guildId);
+    if (!session) {
+      return i.reply({ content: 'Primero usa /join para entrar a un canal de voz.', ephemeral: true });
+    }
+    const estado = i.options.getString('estado', true);
+    if (estado === 'on') {
+      session.voiceOn = true;
+      return i.reply('Voz activada: ahora hablaré las traducciones.');
+    }
+    session.voiceOn = false;
+    session.player.stop();
+    return i.reply('Voz desactivada.');
+  }
+
   if (i.commandName === 'leave') {
     const conn = getVoiceConnection(i.guildId);
     if (!conn) return i.reply({ content: 'No estoy en un canal de voz.', ephemeral: true });
@@ -261,6 +317,7 @@ client.on(Events.InteractionCreate, async (i) => {
     }
     if (s) conn.receiver.speaking.off('start', s.onSpeak);
     sessions.delete(i.guildId);
+    s?.player?.stop?.();
     conn.destroy();
     if (s && s.transcript.length) {
       await i.editReply('Listo, salí del canal. Transcripción guardada arriba.');
@@ -288,7 +345,8 @@ client.on(Events.InteractionCreate, async (i) => {
       });
       await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
 
-      const session = { textChannel: i.channel, active: new Set(), onSpeak: null, transcript: [], startedAt: new Date() };
+      const session = { textChannel: i.channel, active: new Set(), onSpeak: null, transcript: [], startedAt: new Date(), voiceOn: false, player: createAudioPlayer() };
+      connection.subscribe(session.player);
       session.onSpeak = (userId) => listen(connection, userId, i.guildId, session);
       connection.receiver.speaking.on('start', session.onSpeak);
       sessions.set(i.guildId, session);
