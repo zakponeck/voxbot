@@ -62,7 +62,7 @@ async function groqRequest(makeRequest) {
 }
 
 const STT_MODEL = process.env.STT_MODEL || 'whisper-large-v3-turbo';
-const LLM_MODEL = process.env.LLM_MODEL || 'openai/gpt-oss-20b';
+const LLM_MODELS = [...new Set([process.env.LLM_MODEL || 'openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b'])]; // Rotación de modelos LLM, en orden: ante 429 o 404 de Groq, translate() prueba el siguiente modelo con las mismas keys.
 const DEFAULT_TARGET = process.env.DEFAULT_TARGET || 'español';
 const TTS_MODEL = process.env.TTS_MODEL || 'playai-tts';
 const TTS_VOICE = process.env.TTS_VOICE || 'Fritz-PlayAI';
@@ -132,11 +132,11 @@ async function transcribe(mono) {
   return { text: (j.text || '').trim(), lang: j.language || '?' };
 }
 
-async function translate(text, target) {
-  const r = await groqRequest((key) => fetch(`${GROQ}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: LLM_MODEL, temperature: 0, max_completion_tokens: 1024, reasoning_effort: 'low', messages: [ { role: 'system', content: `Eres un traductor. Traduce el texto del usuario al idioma: ${target}. ` + 'Responde SOLO con la traducción, sin comentarios. ' + 'Si ya está en ese idioma, devuélvelo igual.' }, { role: 'user', content: text } ] }) }));
-  if (!r.ok) throw new Error(`LLM ${r.status}: ${await r.text()}`);
-  const j = await r.json();
-  return j.choices[0].message.content.trim();
+async function translate(text, target) { let lastError; for (const model of LLM_MODELS) { try { // Ante 429 o 404 de Groq se prueba el siguiente modelo; solo la frase en curso tarda unos segundos más.
+  const r = await groqRequest((key) => fetch(`${GROQ}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, temperature: 0, ...(model.startsWith('openai/gpt-oss-') ? { max_completion_tokens: 1024, reasoning_effort: 'low' } : {}), messages: [ { role: 'system', content: `Eres un traductor. Traduce el texto del usuario al idioma: ${target}. ` + 'Responde SOLO con la traducción, sin comentarios. ' + 'Si ya está en ese idioma, devuélvelo igual.' }, { role: 'user', content: text } ] }) }));
+  if (r.ok) { const j = await r.json(); return j.choices[0].message.content.trim(); } lastError = new Error(`LLM ${r.status}: ${await r.text()}`); if (r.status !== 429 && r.status !== 404) throw lastError; console.error(`[LLM] ${model} devolvió ${r.status}; probando el siguiente modelo...`);
+  } catch (e) { if (!/^(Groq|LLM) 429:/.test(e.message || '')) throw e; lastError = e; console.error(`[LLM] ${model} devolvió 429 en todas las keys; probando el siguiente modelo...`); } }
+  throw lastError || new Error('LLM: no hay modelos disponibles');
 }
 
 // ---------- pipeline por hablante ----------
