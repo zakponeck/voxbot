@@ -36,3 +36,5 @@ node index.js
 - Ignora silencios y ruido bajo para no inventar texto.
 - Si te pasas del límite gratis de Groq verás errores 429 en los logs; el bot sigue vivo.
 - Latencia típica: 2–4 s después de que alguien termina de hablar.
+
+- Reconexión automática de voz: si la conexión se cae, el bot reintenta volver solo al mismo canal (2s, 5s, 10s, 20s, 30s; hasta 5 intentos) conservando la sesión —canal de texto, idioma, voz on/off, transcripción, hora de inicio y líneas—; con /leave no reconecta. Si agota los intentos, borra la sesión y avisa en el canal de texto.
