@@ -15,6 +15,8 @@ Entra a tu canal de voz, escucha a cada persona, transcribe con Whisper (Groq) y
 2. **API key de Groq** (nivel gratis): https://console.groq.com/keys
 3. Variables de entorno (o `.env`, copiando `.env.example`): `DISCORD_TOKEN` y `GROQ_API_KEY`.
 
+**Respaldo de keys de Groq:** puedes definir `GROQ_API_KEYS` con varias keys separadas por coma, como respaldo; si una key se bloquea (429 o 401), el bot prueba la siguiente. Si solo hay una key, también funciona `GROQ_API_KEY`.
+
 ## Correr local
 Requiere Node 22.12 o superior.
 
