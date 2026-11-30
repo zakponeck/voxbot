@@ -274,6 +274,9 @@ const commands = [
   new SlashCommandBuilder()
     .setName('leave')
     .setDescription('Detiene la traducción y sale del canal de voz'),
+  new SlashCommandBuilder()
+    .setName('estado')
+    .setDescription('Muestra si estoy en voz, idioma, líneas traducidas y keys de Groq'),
 ].map((c) => c.toJSON());
 
 client.once(Events.ClientReady, async (c) => {
@@ -325,6 +328,16 @@ client.on(Events.InteractionCreate, async (i) => {
     return;
   }
 
+  if (i.commandName === 'estado') {
+    const session = sessions.get(i.guildId);
+    const target = targets.get(i.guildId) || DEFAULT_TARGET;
+    const keys = GROQ_KEYS.length;
+    if (!session) return i.reply({ content: `No estoy en un canal de voz.\nIdioma destino: **${target}**\nVoz: off\nKeys de Groq cargadas: ${keys}`, ephemeral: true });
+    const mins = Math.floor((Date.now() - session.startedAt.getTime()) / 60000);
+    const speakers = new Set(session.transcript.map((l) => l.name)).size;
+    return i.reply({ content: `En voz: **${session.voiceChannel || 'sí'}**\nIdioma destino: **${target}**\nVoz: ${session.voiceOn ? 'on' : 'off'}\nSesión: ${mins} min (desde ${session.startedAt.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })})\nLíneas traducidas: ${session.transcript.length}\nPersonas que han hablado: ${speakers}\nKeys de Groq cargadas: ${keys}`, ephemeral: true });
+  }
+
   if (i.commandName === 'join') {
     const channel = i.member?.voice?.channel;
     if (!channel) {
@@ -343,7 +356,7 @@ client.on(Events.InteractionCreate, async (i) => {
       });
       await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
 
-      const session = { textChannel: i.channel, active: new Set(), onSpeak: null, transcript: [], startedAt: new Date(), voiceOn: false, player: createAudioPlayer() };
+      const session = { textChannel: i.channel, voiceChannel: channel.name, active: new Set(), onSpeak: null, transcript: [], startedAt: new Date(), voiceOn: false, player: createAudioPlayer() };
       connection.subscribe(session.player);
       session.onSpeak = (userId) => listen(connection, userId, i.guildId, session);
       connection.receiver.speaking.on('start', session.onSpeak);
