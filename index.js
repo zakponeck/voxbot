@@ -62,7 +62,7 @@ async function groqRequest(makeRequest) {
 }
 
 const STT_MODEL = process.env.STT_MODEL || 'whisper-large-v3-turbo';
-const LLM_MODEL = process.env.LLM_MODEL || 'llama-3.1-8b-instant';
+const LLM_MODEL = process.env.LLM_MODEL || 'openai/gpt-oss-20b';
 const DEFAULT_TARGET = process.env.DEFAULT_TARGET || 'español';
 const TTS_MODEL = process.env.TTS_MODEL || 'playai-tts';
 const TTS_VOICE = process.env.TTS_VOICE || 'Fritz-PlayAI';
@@ -133,7 +133,7 @@ async function transcribe(mono) {
 }
 
 async function translate(text, target) {
-  const r = await groqRequest((key) => fetch(`${GROQ}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: LLM_MODEL, temperature: 0, messages: [ { role: 'system', content: `Eres un traductor. Traduce el texto del usuario al idioma: ${target}. ` + 'Responde SOLO con la traducción, sin comentarios. ' + 'Si ya está en ese idioma, devuélvelo igual.' }, { role: 'user', content: text } ] }) }));
+  const r = await groqRequest((key) => fetch(`${GROQ}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: LLM_MODEL, temperature: 0, max_completion_tokens: 1024, reasoning_effort: 'low', messages: [ { role: 'system', content: `Eres un traductor. Traduce el texto del usuario al idioma: ${target}. ` + 'Responde SOLO con la traducción, sin comentarios. ' + 'Si ya está en ese idioma, devuélvelo igual.' }, { role: 'user', content: text } ] }) }));
   if (!r.ok) throw new Error(`LLM ${r.status}: ${await r.text()}`);
   const j = await r.json();
   return j.choices[0].message.content.trim();
