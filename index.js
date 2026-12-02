@@ -1,5 +1,5 @@
 // VoxBot: traduce voz a texto en tiempo real en canales de voz de Discord.
-// Flujo: voz -> Groq Whisper (transcripción) -> Groq LLM (traducción) -> canal de texto.
+// Flujo: voz -> Groq Whisper (transcripción) -> Groq LLM (traducción) -> canal de texto + Azure Speech (voz).
 import 'dotenv/config';
 import http from 'node:http';
 import { Readable } from 'node:stream';
@@ -67,7 +67,17 @@ const STT_MODEL = process.env.STT_MODEL || 'whisper-large-v3-turbo';
 const LLM_MODELS = [...new Set([process.env.LLM_MODEL || 'openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b'])]; // Rotación de modelos LLM, en orden: ante 429 o 404 de Groq, translate() prueba el siguiente modelo con las mismas keys.
 const DEFAULT_TARGET = process.env.DEFAULT_TARGET || 'español';
 const EDGE_TTS_VOICES = { espanol: 'es-MX-DaliaNeural', es: 'es-MX-DaliaNeural', ingles: 'en-US-AriaNeural', en: 'en-US-AriaNeural', polaco: 'pl-PL-ZofiaNeural', pl: 'pl-PL-ZofiaNeural', turco: 'tr-TR-EmelNeural', tr: 'tr-TR-EmelNeural', rumano: 'ro-RO-AlinaNeural', ro: 'ro-RO-AlinaNeural' }; const edgeVoiceForSession = (session) => { const lang = String(targets.get(session?.textChannel?.guildId) || DEFAULT_TARGET || 'espanol').toLowerCase().normalize('NFD').replace(/[^a-z]/g, ''); return EDGE_TTS_VOICES[lang] || 'es-MX-DaliaNeural'; };
-const CRLF = String.fromCharCode(13, 10); const edgeTtsMp3 = (text, voice) => new Promise((resolve, reject) => { const chunks = []; const requestId = 'voxbot-' + Date.now() + '-' + Math.random().toString(36).slice(2); const lang = voice.split('-').slice(0, 2).join('-'); const escaped = String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); const ssml = '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="' + lang + '"><voice name="' + voice + '">' + escaped + '</voice></speak>'; let finished = false; const ws = new WebSocket('wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=6A5AA1D4EAFF4E9FB9E31F416B1A13'); ws.binaryType = 'arraybuffer'; const timer = setTimeout(() => finish(new Error('Edge TTS: tiempo de espera agotado')), 20000); function finish(err) { if (finished) return; finished = true; clearTimeout(timer); try { ws.close(); } catch {} if (err) reject(err); else resolve(Buffer.concat(chunks)); } ws.onopen = () => { ws.send('Path: speech.config' + CRLF + 'Content-Type: application/json; charset=utf-8' + CRLF + CRLF + '{"context":{"synthesis":{"audio":{"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}'); ws.send('X-RequestId: ' + requestId + CRLF + 'Content-Type: application/ssml+xml' + CRLF + 'Path: ssml' + CRLF + CRLF + ssml); }; ws.onmessage = (event) => { const data = event.data; if (typeof data === 'string') { if (data.includes('Path:turn.end')) finish(null); return; } const buf = Buffer.from(data); const sep = buf.indexOf(CRLF + CRLF); if (sep >= 0) { if (buf.subarray(0, sep).toString().includes('Path:audio')) chunks.push(buf.subarray(sep + 4)); } else { chunks.push(buf); } }; ws.onerror = () => finish(new Error('Edge TTS: error de WebSocket')); ws.onclose = () => { if (!finished) { if (chunks.length) finish(null); else finish(new Error('Edge TTS: conexion cerrada sin audio')); } }; }); const LANG_COLORS = { 'español': 0xC60B1E, 'inglés': 0x00247D, 'polaco': 0xDC143C, 'turco': 0xE30A17, 'rumano': 0x002B7F };
+const AZURE_SPEECH_KEY = process.env.AZURE_SPEECH_KEY || '';
+const AZURE_SPEECH_REGION = process.env.AZURE_SPEECH_REGION || '';
+const escapeXml = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+async function azureTtsMp3(text, voice) {
+  const lang = voice.split('-').slice(0, 2).join('-');
+  const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${lang}"><voice name="${voice}">${escapeXml(text)}</voice></speak>`;
+  const r = await fetch(`https://${AZURE_SPEECH_REGION}.tts.speech.microsoft.com/cognitiveservices/v1`, { method: 'POST', headers: { 'Ocp-Apim-Subscription-Key': AZURE_SPEECH_KEY, 'Content-Type': 'application/ssml+xml', 'X-Microsoft-OutputFormat': 'audio-24khz-48kbitrate-mono-mp3', 'User-Agent': 'VoxBot' }, body: ssml });
+  if (!r.ok) throw new Error(`Azure Speech ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  return Buffer.from(await r.arrayBuffer());
+}
+const LANG_COLORS = { 'español': 0xC60B1E, 'inglés': 0x00247D, 'polaco': 0xDC143C, 'turco': 0xE30A17, 'rumano': 0x002B7F };
 
 const SILENCE_MS = 900;
 const MIN_SECONDS = 0.6;
@@ -338,11 +348,12 @@ function transcriptSummary(session) {
 
 async function speak(text, session) {
   if (session.player.state.status === AudioPlayerStatus.Playing || session.player.state.status === AudioPlayerStatus.Buffering) return;
-  try { const buffer = await edgeTtsMp3(text, edgeVoiceForSession(session));
-  if (!buffer || !buffer.length) { console.error('Edge TTS: sin audio'); return; }
+  if (!AZURE_SPEECH_KEY || !AZURE_SPEECH_REGION) { console.error('Azure Speech: faltan AZURE_SPEECH_KEY o AZURE_SPEECH_REGION'); return; }
+  try { const buffer = await azureTtsMp3(text, edgeVoiceForSession(session));
+  if (!buffer || !buffer.length) { console.error('Azure Speech: sin audio'); return; }
   const resource = createAudioResource(Readable.from(buffer));
   session.player.play(resource);
-  } catch (e) { console.error('Edge TTS:', e.message); }
+  } catch (e) { console.error('Azure Speech:', e.message); }
 }
 
 // ---------- Discord ----------
@@ -445,6 +456,7 @@ client.on(Events.InteractionCreate, async (i) => {
       const connection = joinVoiceChannel({ channelId: channel.id, guildId: i.guildId, adapterCreator: i.guild.voiceAdapterCreator, selfDeaf: false });
       await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
       const session = { textChannel: i.channel, voiceChannel: channel.name, voiceChannelId: channel.id, adapterCreator: i.guild.voiceAdapterCreator, active: new Set(), onSpeak: null, transcript: [], startedAt: new Date(), voiceOn: false, player: createAudioPlayer(), leaving: false, reconnecting: false };
+      session.player.on('error', (e) => { console.error('Reproductor:', e.message); try { session.player.stop(); } catch {} });
       sessions.set(i.guildId, session);
       attachConnection(connection, i.guildId, session);
       await i.editReply(`Escuchando. Traduzco a **${targets.get(i.guildId) || DEFAULT_TARGET}** en este canal. Cambia con /idioma. Si configuraste tu idioma personal con /mi-idioma o por DM, también te llegará por DM en ese idioma.`);
