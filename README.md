@@ -7,7 +7,7 @@ Entra a tu canal de voz, escucha a cada persona, transcribe con Whisper (Groq) y
 ## Comandos
 
 - `/join` — entra a tu canal de voz y empieza a traducir
-- `/idioma <idioma>` — cambia el idioma destino general (ej. `español`, `English`, `français`)
+- `/idioma <idioma>` — cambia el idioma destino general (ej. `español`, `English`, `polski`)
 - `/mi-idioma <idioma>` — guarda TU idioma personal (funciona en el servidor y en DM con el bot)
 - `/voz <on|off>` — activa o apaga que el bot hable las traducciones en voz
 - `/leave` — detiene y sale
@@ -15,7 +15,7 @@ Entra a tu canal de voz, escucha a cada persona, transcribe con Whisper (Groq) y
 
 ## Idioma por persona
 
-Idiomas: español, inglés, polaco, francés, alemán, italiano, portugués, japonés, chino, coreano y ruso.
+Idiomas: español, inglés, polaco, rumano y turco.
 
 Cada usuario puede elegir su idioma de dos formas:
 

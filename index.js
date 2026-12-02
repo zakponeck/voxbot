@@ -66,8 +66,8 @@ async function groqRequest(makeRequest) {
 const STT_MODEL = process.env.STT_MODEL || 'whisper-large-v3-turbo';
 const LLM_MODELS = [...new Set([process.env.LLM_MODEL || 'openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b'])]; // Rotación de modelos LLM, en orden: ante 429 o 404 de Groq, translate() prueba el siguiente modelo con las mismas keys.
 const DEFAULT_TARGET = process.env.DEFAULT_TARGET || 'español';
-const EDGE_TTS_VOICES = { espanol: 'es-MX-DaliaNeural', es: 'es-MX-DaliaNeural', ingles: 'en-US-AriaNeural', en: 'en-US-AriaNeural', polaco: 'pl-PL-ZofiaNeural', pl: 'pl-PL-ZofiaNeural', frances: 'fr-FR-DeniseNeural', fr: 'fr-FR-DeniseNeural', aleman: 'de-DE-KatjaNeural', de: 'de-DE-KatjaNeural', italiano: 'it-IT-ElsaNeural', it: 'it-IT-ElsaNeural', japones: 'ja-JP-NanamiNeural', ja: 'ja-JP-NanamiNeural', chino: 'zh-CN-XiaoxiaoNeural', zh: 'zh-CN-XiaoxiaoNeural', coreano: 'ko-KR-SunHiNeural', ko: 'ko-KR-SunHiNeural', turco: 'tr-TR-EmelNeural', tr: 'tr-TR-EmelNeural', rumano: 'ro-RO-AlinaNeural', ro: 'ro-RO-AlinaNeural' }; const edgeVoiceForSession = (session) => { const lang = String(targets.get(session?.textChannel?.guildId) || DEFAULT_TARGET || 'espanol').toLowerCase().normalize('NFD').replace(/[^a-z]/g, ''); return EDGE_TTS_VOICES[lang] || 'es-MX-DaliaNeural'; };
-const CRLF = String.fromCharCode(13, 10); const edgeTtsMp3 = (text, voice) => new Promise((resolve, reject) => { const chunks = []; const requestId = 'voxbot-' + Date.now() + '-' + Math.random().toString(36).slice(2); const lang = voice.split('-').slice(0, 2).join('-'); const escaped = String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); const ssml = '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="' + lang + '"><voice name="' + voice + '">' + escaped + '</voice></speak>'; let finished = false; const ws = new WebSocket('wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=6A5AA1D4EAFF4E9FB9E31F416B1A13'); ws.binaryType = 'arraybuffer'; const timer = setTimeout(() => finish(new Error('Edge TTS: tiempo de espera agotado')), 20000); function finish(err) { if (finished) return; finished = true; clearTimeout(timer); try { ws.close(); } catch {} if (err) reject(err); else resolve(Buffer.concat(chunks)); } ws.onopen = () => { ws.send('Path: speech.config' + CRLF + 'Content-Type: application/json; charset=utf-8' + CRLF + CRLF + '{"context":{"synthesis":{"audio":{"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}'); ws.send('X-RequestId: ' + requestId + CRLF + 'Content-Type: application/ssml+xml' + CRLF + 'Path: ssml' + CRLF + CRLF + ssml); }; ws.onmessage = (event) => { const data = event.data; if (typeof data === 'string') { if (data.includes('Path:turn.end')) finish(null); return; } const buf = Buffer.from(data); const sep = buf.indexOf(CRLF + CRLF); if (sep >= 0) { if (buf.subarray(0, sep).toString().includes('Path:audio')) chunks.push(buf.subarray(sep + 4)); } else { chunks.push(buf); } }; ws.onerror = () => finish(new Error('Edge TTS: error de WebSocket')); ws.onclose = () => { if (!finished) { if (chunks.length) finish(null); else finish(new Error('Edge TTS: conexion cerrada sin audio')); } }; }); const LANG_COLORS = { 'español': 0xC60B1E, 'inglés': 0x00247D, 'polaco': 0xDC143C, 'francés': 0x0055A4, 'alemán': 0xFFCE00, 'italiano': 0x009246, 'japonés': 0xBC002D, 'chino': 0xDE2910, 'coreano': 0x0047A0, 'turco': 0xE30A17, 'rumano': 0x002B7F };
+const EDGE_TTS_VOICES = { espanol: 'es-MX-DaliaNeural', es: 'es-MX-DaliaNeural', ingles: 'en-US-AriaNeural', en: 'en-US-AriaNeural', polaco: 'pl-PL-ZofiaNeural', pl: 'pl-PL-ZofiaNeural', turco: 'tr-TR-EmelNeural', tr: 'tr-TR-EmelNeural', rumano: 'ro-RO-AlinaNeural', ro: 'ro-RO-AlinaNeural' }; const edgeVoiceForSession = (session) => { const lang = String(targets.get(session?.textChannel?.guildId) || DEFAULT_TARGET || 'espanol').toLowerCase().normalize('NFD').replace(/[^a-z]/g, ''); return EDGE_TTS_VOICES[lang] || 'es-MX-DaliaNeural'; };
+const CRLF = String.fromCharCode(13, 10); const edgeTtsMp3 = (text, voice) => new Promise((resolve, reject) => { const chunks = []; const requestId = 'voxbot-' + Date.now() + '-' + Math.random().toString(36).slice(2); const lang = voice.split('-').slice(0, 2).join('-'); const escaped = String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); const ssml = '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="' + lang + '"><voice name="' + voice + '">' + escaped + '</voice></speak>'; let finished = false; const ws = new WebSocket('wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=6A5AA1D4EAFF4E9FB9E31F416B1A13'); ws.binaryType = 'arraybuffer'; const timer = setTimeout(() => finish(new Error('Edge TTS: tiempo de espera agotado')), 20000); function finish(err) { if (finished) return; finished = true; clearTimeout(timer); try { ws.close(); } catch {} if (err) reject(err); else resolve(Buffer.concat(chunks)); } ws.onopen = () => { ws.send('Path: speech.config' + CRLF + 'Content-Type: application/json; charset=utf-8' + CRLF + CRLF + '{"context":{"synthesis":{"audio":{"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}'); ws.send('X-RequestId: ' + requestId + CRLF + 'Content-Type: application/ssml+xml' + CRLF + 'Path: ssml' + CRLF + CRLF + ssml); }; ws.onmessage = (event) => { const data = event.data; if (typeof data === 'string') { if (data.includes('Path:turn.end')) finish(null); return; } const buf = Buffer.from(data); const sep = buf.indexOf(CRLF + CRLF); if (sep >= 0) { if (buf.subarray(0, sep).toString().includes('Path:audio')) chunks.push(buf.subarray(sep + 4)); } else { chunks.push(buf); } }; ws.onerror = () => finish(new Error('Edge TTS: error de WebSocket')); ws.onclose = () => { if (!finished) { if (chunks.length) finish(null); else finish(new Error('Edge TTS: conexion cerrada sin audio')); } }; }); const LANG_COLORS = { 'español': 0xC60B1E, 'inglés': 0x00247D, 'polaco': 0xDC143C, 'turco': 0xE30A17, 'rumano': 0x002B7F };
 
 const SILENCE_MS = 900;
 const MIN_SECONDS = 0.6;
@@ -91,26 +91,14 @@ const LANGUAGE_CHOICES = [
   { name: 'español', value: 'español' },
   { name: 'inglés', value: 'inglés' },
   { name: 'polaco', value: 'polaco' },
-  { name: 'francés', value: 'francés' },
-  { name: 'alemán', value: 'alemán' },
-  { name: 'italiano', value: 'italiano' },
   { name: 'turco', value: 'turco' },
-  { name: 'japonés', value: 'japonés' },
-  { name: 'chino', value: 'chino' },
-  { name: 'coreano', value: 'coreano' },
   { name: 'rumano', value: 'rumano' },
 ];
 const LANGUAGE_ALIASES = {
   espanol: 'español', spanish: 'español', es: 'español',
   ingles: 'inglés', english: 'inglés', en: 'inglés',
   polaco: 'polaco', polish: 'polaco', pl: 'polaco',
-  frances: 'francés', french: 'francés', fr: 'francés',
-  aleman: 'alemán', german: 'alemán', deutsch: 'alemán', de: 'alemán',
-  italiano: 'italiano', italian: 'italiano', it: 'italiano',
   turco: 'turco', turkish: 'turco', tr: 'turco',
-  japones: 'japonés', japanese: 'japonés', ja: 'japonés',
-  chino: 'chino', chinese: 'chino', mandarin: 'chino', zh: 'chino',
-  coreano: 'coreano', korean: 'coreano', ko: 'coreano',
   rumano: 'rumano', romanian: 'rumano', ro: 'rumano',
 };
 function parsePersonalLanguage(input) {
@@ -365,7 +353,7 @@ const client = new Client({
 
 const commands = [
   new SlashCommandBuilder().setName('join').setDescription('Entra a tu canal de voz y traduce lo que se hable'),
-  new SlashCommandBuilder().setName('idioma').setDescription('Cambia el idioma destino (ej. español, English, français)').addStringOption((o) => o.setName('idioma').setDescription('Idioma destino').setRequired(true).setAutocomplete(true)),
+  new SlashCommandBuilder().setName('idioma').setDescription('Cambia el idioma destino (ej. español, English, polski)').addStringOption((o) => o.setName('idioma').setDescription('Idioma destino').setRequired(true).setAutocomplete(true)),
   new SlashCommandBuilder().setName('mi-idioma').setDescription('Guarda tu idioma personal: te enviaré por DM la traducción en ese idioma').addStringOption((o) => o.setName('idioma').setDescription('Tu idioma personal').setRequired(true).setAutocomplete(true)).setContexts(InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel),
   new SlashCommandBuilder().setName('voz').setDescription('Activa o apaga que el bot hable las traducciones en voz').addStringOption((o) => o.setName('estado').setDescription('Activa o apaga la voz').setRequired(true).addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' })),
   new SlashCommandBuilder().setName('leave').setDescription('Detiene la traducción y sale del canal de voz'),
@@ -392,7 +380,7 @@ client.on(Events.MessageCreate, async (msg) => {
   }
   const idioma = parsePersonalLanguage(raw);
   if (!idioma) {
-    await msg.reply('No reconocí ese idioma. Mándame uno de estos: español, inglés, polaco, francés, alemán, italiano, japonés, chino, coreano, turco o rumano. También puedes usar /mi-idioma.').catch(() => {});
+    await msg.reply('No reconocí ese idioma. Mándame uno de estos: español, inglés, polaco, rumano o turco. También puedes usar /mi-idioma.').catch(() => {});
     return;
   }
   personalTargets.set(msg.author.id, idioma);
