@@ -31,6 +31,21 @@ if (!TOKEN || !GROQ_KEYS.length) {
   process.exit(1);
 }
 console.log(`Groq: ${GROQ_KEYS.length} key(s) cargadas como respaldo.`);
+// Revisión de validez de cada key al arrancar: prueba GET /models con cada una y
+// anota solo el índice y el código (200 = válida, 401 = inválida). Nunca valores.
+(async () => {
+  const estados = [];
+  for (let i = 0; i < GROQ_KEYS.length; i++) {
+    try {
+      const c = new AbortController();
+      const t = setTimeout(() => c.abort(), 10000);
+      const r = await fetch('https://api.groq.com/openai/v1/models', { headers: { Authorization: `Bearer ${GROQ_KEYS[i]}` }, signal: c.signal });
+      clearTimeout(t);
+      estados.push(`#${i} ${r.status === 200 ? 'OK' : r.status}`);
+    } catch (e) { estados.push(`#${i} error`); }
+  }
+  console.log(`Groq keys estado: ${estados.join(', ')}`);
+})();
 let keyIndex = 0;
 let blockedUntil = GROQ_KEYS.map(() => 0);
 function getKey() {
@@ -40,9 +55,12 @@ function getKey() {
   }
   return GROQ_KEYS[keyIndex];
 }
-function markBlocked(key) {
+function markBlocked(key, reason) {
   const idx = GROQ_KEYS.indexOf(key);
-  if (idx >= 0) blockedUntil[idx] = Date.now() + 60 * 60 * 1000;
+  if (idx >= 0) {
+    blockedUntil[idx] = Date.now() + 60 * 60 * 1000;
+    console.error(`Groq: key #${idx} bloqueada (${reason}), probando la siguiente...`);
+  }
   keyIndex = (idx + 1) % GROQ_KEYS.length;
 }
 async function groqRequest(makeRequest) {
@@ -52,13 +70,12 @@ async function groqRequest(makeRequest) {
     try {
       const r = await makeRequest(key);
       if (r.status === 429 || r.status === 401) {
-        console.error(`Groq: key bloqueada (${r.status}), probando la siguiente...`);
-        markBlocked(key);
+        markBlocked(key, r.status);
         lastError = new Error(`Groq ${r.status}: ${await r.text()}`);
         continue;
       }
       return r;
-    } catch (e) { lastError = e; markBlocked(key); }
+    } catch (e) { lastError = e; markBlocked(key, 'error'); }
   }
   throw lastError || new Error('Groq: no hay keys disponibles');
 }
