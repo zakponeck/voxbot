@@ -2,6 +2,7 @@
 // Flujo: voz -> Groq Whisper (transcripción) -> Groq LLM (traducción) -> canal de texto + Azure Speech (voz).
 import 'dotenv/config';
 import http from 'node:http';
+import fs from 'node:fs';
 import { Readable } from 'node:stream';
 import {
   Client,
@@ -111,6 +112,23 @@ const GROQ = 'https://api.groq.com/openai/v1';
 const targets = new Map(); // guildId -> idioma destino general
 const personalTargets = new Map(); // userId -> idioma destino personal (en memoria; se pierde al reiniciar)
 const sessions = new Map(); // guildId -> { textChannel, voiceChannel, voiceChannelId, adapterCreator, active:Set, onSpeak, transcript, startedAt, voiceOn, player, leaving, reconnecting }
+// Auto-rejoin tras un reinicio del proceso (p. ej. si el decodificador Opus
+// tumba el proceso): se guarda la sesión activa en disco al hacer /join y se
+// borra al hacer /leave; al arrancar, si hay sesión guardada y el canal de voz
+// sigue con gente, el bot vuelve a entrar solo. Sobrevive a un reinicio del
+// proceso en la misma instancia; un redeploy (contenedor nuevo) lo pierde.
+const SESSION_STATE_FILE = new URL('./session-state.json', import.meta.url);
+function saveSessionState(session) {
+  try {
+    fs.writeFileSync(SESSION_STATE_FILE, JSON.stringify({ guildId: session.textChannel.guildId, voiceChannelId: session.voiceChannelId, textChannelId: session.textChannel.id }));
+  } catch (e) { console.error('No pude guardar la sesión:', e.message); }
+}
+function clearSessionState() {
+  try { fs.unlinkSync(SESSION_STATE_FILE); } catch {}
+}
+function loadSessionState() {
+  try { return JSON.parse(fs.readFileSync(SESSION_STATE_FILE, 'utf-8')); } catch { return null; }
+}
 // Reconexión automática de voz: esperas crecientes entre intentos (2s, 5s, 10s, 20s, 30s), hasta 5 intentos.
 const RECONNECT_DELAYS_MS = [2000, 5000, 10000, 20000, 30000];
 
@@ -418,6 +436,29 @@ const commands = [
 client.once(Events.ClientReady, async (c) => {
   console.log(`Conectado como ${c.user.tag}`);
   await c.application.commands.set(commands);
+  // Auto-rejoin: si el proceso se reinició con una sesión activa guardada,
+  // volver a entrar al mismo canal de voz si sigue habiendo gente.
+  const saved = loadSessionState();
+  if (!saved?.guildId || !saved?.voiceChannelId || !saved?.textChannelId) return;
+  try {
+    const guild = await c.guilds.fetch(saved.guildId);
+    const voiceChannel = await guild.channels.fetch(saved.voiceChannelId).catch(() => null);
+    const textChannel = await guild.channels.fetch(saved.textChannelId).catch(() => null);
+    if (!voiceChannel?.isVoiceBased() || !textChannel?.isTextBased()) { clearSessionState(); return; }
+    const members = voiceChannel.members.filter((m) => !m.user.bot);
+    if (!members.size) { console.log('Auto-rejoin: canal de voz vacío, no entro.'); clearSessionState(); return; }
+    const connection = joinVoiceChannel({ channelId: voiceChannel.id, guildId: guild.id, adapterCreator: guild.voiceAdapterCreator, selfDeaf: false });
+    await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
+    const session = { textChannel, voiceChannel: voiceChannel.name, voiceChannelId: voiceChannel.id, adapterCreator: guild.voiceAdapterCreator, active: new Set(), onSpeak: null, transcript: [], startedAt: new Date(), voiceOn: false, player: createAudioPlayer(), leaving: false, reconnecting: false };
+    session.player.on('error', (e) => { console.error('Reproductor:', e.message); try { session.player.stop(); } catch {} });
+    sessions.set(guild.id, session);
+    attachConnection(connection, guild.id, session);
+    await textChannel.send(`Volví a entrar a **${voiceChannel.name}** solo después de un reinicio. Traduzco a **${targets.get(guild.id) || DEFAULT_TARGET}** aquí.`);
+    console.log(`Auto-rejoin: entré a ${voiceChannel.name} (${guild.id}).`);
+  } catch (e) {
+    console.error('Auto-rejoin falló:', e.message);
+    clearSessionState();
+  }
 });
 
 // DM con el idioma: en un DM, manda solo el nombre del idioma (ej. "inglés").
@@ -475,6 +516,7 @@ client.on(Events.InteractionCreate, async (i) => {
     if (s) s.leaving = true;
     if (s) conn.receiver.speaking.off('start', s.onSpeak);
     sessions.delete(i.guildId);
+    clearSessionState();
     s?.player?.stop?.();
     conn.destroy();
     if (s && s.transcript.length) { await i.editReply('Listo, salí del canal. Transcripción guardada arriba.'); } else { await i.editReply('Listo, salí del canal.'); }
@@ -528,6 +570,7 @@ client.on(Events.InteractionCreate, async (i) => {
       const session = { textChannel, voiceChannel: channel.name, voiceChannelId: channel.id, adapterCreator: i.guild.voiceAdapterCreator, active: new Set(), onSpeak: null, transcript: [], startedAt: new Date(), voiceOn: false, player: createAudioPlayer(), leaving: false, reconnecting: false };
       session.player.on('error', (e) => { console.error('Reproductor:', e.message); try { session.player.stop(); } catch {} });
       sessions.set(i.guildId, session);
+      saveSessionState(session);
       attachConnection(connection, i.guildId, session);
       await i.editReply(`Escuchando en **${channel.name}**. Traduzco a **${targets.get(i.guildId) || DEFAULT_TARGET}** en <#${textChannel.id}>. Cambia con /idioma. Si configuraste tu idioma personal con /mi-idioma o por DM, también te llegará por DM en ese idioma.`);
     } catch (e) {
