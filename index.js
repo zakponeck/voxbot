@@ -210,6 +210,27 @@ async function translate(text, target) {
   throw lastError || new Error('LLM: no hay modelos disponibles');
 }
 
+// Resumen de la sesión con el LLM: de qué se habló, puntos clave y acuerdos.
+// No sale de voz ni corta la sesión; solo resume lo transcrito hasta ahora.
+async function summarize(session, target) {
+  const lines = session.transcript.slice(-150).map((l) => `${l.name}: ${l.translated || l.text}`).join('\n').slice(-6000);
+  let lastError;
+  for (const model of LLM_MODELS) {
+    try {
+      const r = await groqRequest((key) => fetch(`${GROQ}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, temperature: 0.3, ...(model.startsWith('openai/gpt-oss-') ? { max_completion_tokens: 1024, reasoning_effort: 'low' } : {}), messages: [{ role: 'system', content: `Eres un asistente que resume conversaciones de voz. Resume la conversación en el idioma: ${target}. Responde SOLO con el resumen en ese idioma, en pocas líneas: de qué se habló, puntos clave y acuerdos si los hay. Sin comentarios extra.` }, { role: 'user', content: lines }] }) }));
+      if (r.ok) { const j = await r.json(); return j.choices[0].message.content.trim(); }
+      lastError = new Error(`LLM ${r.status}: ${await r.text()}`);
+      if (r.status !== 429 && r.status !== 404) throw lastError;
+      console.error(`[LLM] ${model} devolvió ${r.status}; probando el siguiente modelo...`);
+    } catch (e) {
+      if (!/^(Groq|LLM) 429:/.test(e.message || '')) throw e;
+      lastError = e;
+      console.error(`[LLM] ${model} devolvió 429 en todas las keys; probando el siguiente modelo...`);
+    }
+  }
+  throw lastError || new Error('LLM: no hay modelos disponibles');
+}
+
 // ---------- pipeline por hablante ----------
 async function handleChunk(pcm, userId, guildId, session) {
   const mono = toMono16k(pcm);
@@ -391,6 +412,7 @@ const commands = [
   new SlashCommandBuilder().setName('voz').setDescription('Activa o apaga que el bot hable las traducciones en voz').addStringOption((o) => o.setName('estado').setDescription('Activa o apaga la voz').setRequired(true).addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' })),
   new SlashCommandBuilder().setName('leave').setDescription('Detiene la traducción y sale del canal de voz'),
   new SlashCommandBuilder().setName('estado').setDescription('Muestra si estoy en voz, idioma, líneas traducidas y keys de Groq'),
+  new SlashCommandBuilder().setName('resumen').setDescription('Resume lo que se ha hablado en voz hasta ahora, sin salir del canal').addStringOption((o) => o.setName('idioma').setDescription('Idioma del resumen (por defecto, el idioma destino del canal)').setAutocomplete(true)),
 ].map((c) => c.toJSON());
 
 client.once(Events.ClientReady, async (c) => {
@@ -468,6 +490,23 @@ client.on(Events.InteractionCreate, async (i) => {
     const mins = Math.floor((Date.now() - session.startedAt.getTime()) / 60000);
     const speakers = new Set(session.transcript.map((l) => l.name)).size;
     return i.reply({ content: `En voz: **${session.voiceChannel || 'sí'}**\nIdioma destino: **${target}**\n${personalLine}\nVoz: ${session.voiceOn ? 'on' : 'off'}\nSesión: ${mins} min (desde ${session.startedAt.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })})\nLíneas traducidas: ${session.transcript.length}\nPersonas que han hablado: ${speakers}\nKeys de Groq cargadas: ${keys}`, ephemeral: true });
+  }
+  if (i.commandName === 'resumen') {
+    const session = sessions.get(i.guildId);
+    if (!session) return i.reply({ content: 'No estoy en un canal de voz.', ephemeral: true });
+    if (!session.transcript.length) return i.reply({ content: 'Aún no hay nada que resumir.', ephemeral: true });
+    await i.deferReply({ ephemeral: true });
+    const lang = i.options.getString('idioma') || targets.get(i.guildId) || DEFAULT_TARGET;
+    try {
+      const summary = await summarize(session, lang);
+      const mins = Math.floor((Date.now() - session.startedAt.getTime()) / 60000);
+      await session.textChannel.send({ embeds: [new EmbedBuilder().setColor(LANG_COLORS[lang] || 0x5865F2).setDescription(`**Resumen** (${session.transcript.length} líneas, ${mins} min)\n${summary.slice(0, 3800)}`)] });
+      await i.editReply(`Resumen publicado en <#${session.textChannel.id}>.`);
+    } catch (e) {
+      console.error('Resumen falló:', e.message);
+      await i.editReply('No pude generar el resumen. Inténtalo de nuevo en un momento.');
+    }
+    return;
   }
   if (i.commandName === 'join') {
     const channel = i.member?.voice?.channel;
