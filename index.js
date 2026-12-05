@@ -83,6 +83,11 @@ async function groqRequest(makeRequest) {
 const STT_MODEL = process.env.STT_MODEL || 'whisper-large-v3-turbo';
 const LLM_MODELS = [...new Set([process.env.LLM_MODEL || 'openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b'])]; // Rotación de modelos LLM, en orden: ante 429 o 404 de Groq, translate() prueba el siguiente modelo con las mismas keys.
 const DEFAULT_TARGET = process.env.DEFAULT_TARGET || 'español';
+// Canal de texto fijo para la transcripción/traducciones (p. ej. #bot-commands).
+// Si está configurado, /join manda todo ahí sin importar desde qué canal se invoque.
+// Si está vacío, se usa el canal donde se corre /join (comportamiento anterior).
+const TRANSCRIPT_CHANNEL_ID = (process.env.TRANSCRIPT_CHANNEL_ID || '').trim();
+if (TRANSCRIPT_CHANNEL_ID) console.log(`Canal de transcripción configurado: ${TRANSCRIPT_CHANNEL_ID}`);
 const EDGE_TTS_VOICES = { espanol: 'es-MX-DaliaNeural', es: 'es-MX-DaliaNeural', ingles: 'en-US-AriaNeural', en: 'en-US-AriaNeural', polaco: 'pl-PL-ZofiaNeural', pl: 'pl-PL-ZofiaNeural', turco: 'tr-TR-EmelNeural', tr: 'tr-TR-EmelNeural', rumano: 'ro-RO-AlinaNeural', ro: 'ro-RO-AlinaNeural' }; const edgeVoiceForSession = (session) => { const lang = String(targets.get(session?.textChannel?.guildId) || DEFAULT_TARGET || 'espanol').toLowerCase().normalize('NFD').replace(/[^a-z]/g, ''); return EDGE_TTS_VOICES[lang] || 'es-MX-DaliaNeural'; };
 const AZURE_SPEECH_KEY = process.env.AZURE_SPEECH_KEY || '';
 const AZURE_SPEECH_REGION = process.env.AZURE_SPEECH_REGION || '';
@@ -472,11 +477,20 @@ client.on(Events.InteractionCreate, async (i) => {
     try {
       const connection = joinVoiceChannel({ channelId: channel.id, guildId: i.guildId, adapterCreator: i.guild.voiceAdapterCreator, selfDeaf: false });
       await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
-      const session = { textChannel: i.channel, voiceChannel: channel.name, voiceChannelId: channel.id, adapterCreator: i.guild.voiceAdapterCreator, active: new Set(), onSpeak: null, transcript: [], startedAt: new Date(), voiceOn: false, player: createAudioPlayer(), leaving: false, reconnecting: false };
+      // Canal de transcripción: el configurado (TRANSCRIPT_CHANNEL_ID) o el canal de /join.
+      let textChannel = i.channel;
+      if (TRANSCRIPT_CHANNEL_ID) {
+        try {
+          const configured = await i.guild.channels.fetch(TRANSCRIPT_CHANNEL_ID);
+          if (configured?.isTextBased()) textChannel = configured;
+          else console.error('El canal de transcripción configurado no es de texto.');
+        } catch (e) { console.error('No pude cargar el canal de transcripción configurado:', e.message); }
+      }
+      const session = { textChannel, voiceChannel: channel.name, voiceChannelId: channel.id, adapterCreator: i.guild.voiceAdapterCreator, active: new Set(), onSpeak: null, transcript: [], startedAt: new Date(), voiceOn: false, player: createAudioPlayer(), leaving: false, reconnecting: false };
       session.player.on('error', (e) => { console.error('Reproductor:', e.message); try { session.player.stop(); } catch {} });
       sessions.set(i.guildId, session);
       attachConnection(connection, i.guildId, session);
-      await i.editReply(`Escuchando. Traduzco a **${targets.get(i.guildId) || DEFAULT_TARGET}** en este canal. Cambia con /idioma. Si configuraste tu idioma personal con /mi-idioma o por DM, también te llegará por DM en ese idioma.`);
+      await i.editReply(`Escuchando en **${channel.name}**. Traduzco a **${targets.get(i.guildId) || DEFAULT_TARGET}** en <#${textChannel.id}>. Cambia con /idioma. Si configuraste tu idioma personal con /mi-idioma o por DM, también te llegará por DM en ese idioma.`);
     } catch (e) {
       console.error('No pude unirme a voz:', e);
       getVoiceConnection(i.guildId)?.destroy();
