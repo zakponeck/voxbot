@@ -32,16 +32,15 @@ VoxBot guarda ese idioma en memoria por ID de usuario (se pierde si el bot se re
 4. Comprueba tu idioma con `/estado` y quítalo con un DM con el texto `quitar`.
 5. Si tu idioma personal es `español` (igual al general), no debes recibir DM duplicado.
 
-Nota: para que el bot reciba el texto de los DM, el intent MessageContent debe estar activado en el portal de Discord (Bot → Privileged Gateway Intents → Message Content Intent). El comando `/mi-idioma` no necesita ese intent.
-
 ## Configuración (todo gratis)
 
 1. **Token de Discord:** https://discord.com/developers/applications → New Application → Bot → Reset Token.
-   - OAuth2 → URL Generator: marca `bot` + `applications.commands` y los permisos View Channels, Send Messages, Connect y Speak.
+   - OAuth2 → URL Generator: marca `bot` + `applications.commands` y los permisos View Channels, Send Messages, Embed Links, Attach Files, Connect y Speak.
 2. **API key de Groq** (nivel gratis): https://console.groq.com/keys
 3. Variables de entorno (o `.env`, copiando `.env.example`): `DISCORD_TOKEN` y `GROQ_API_KEY`.
+4. **Para `/voz` (Azure Speech):** `AZURE_SPEECH_KEY` y `AZURE_SPEECH_REGION`.
 
-**Respaldo de keys de Groq:** puedes definir `GROQ_API_KEYS` con varias keys separadas por coma, como respaldo; si una key se bloquea (429 o 401), el bot prueba la siguiente. Si solo hay una key, también funciona `GROQ_API_KEY`. Al arrancar, el bot prueba cada key contra la API de Groq y anota en los registros solo su número y estado (`Groq keys estado: #0 OK, #1 OK, ...`; 401 = inválida), y cada bloqueo anota también el número de key (`Groq: key #N bloqueada (401)`). Nunca se registran valores de keys. Los modelos LLM también rotan en `translate()`: ante 429 o 404 de Groq se prueba el siguiente modelo en orden — `openai/gpt-oss-20b`, `openai/gpt-oss-120b` y `qwen/qwen3.8-27b` — sin salirse de voz ni cortar la sesión; solo la frase en curso puede tardar unos segundos más.
+**Respaldo de keys de Groq:** puedes definir `GROQ_API_KEYS` con varias keys separadas por coma, como respaldo; si una key recibe 429 o 401, el bot la pausa (el tiempo que pida Groq, o 1 hora si es inválida) y prueba la siguiente. Las keys de una misma cuenta comparten límite. Si solo hay una key, también funciona `GROQ_API_KEY`. Al arrancar, el bot prueba cada key contra la API de Groq y anota en los registros solo su número y estado (`Groq keys estado: #0 OK, #1 OK, ...`; 401 = inválida), y cada pausa anota también el número de key y el modelo. Nunca se registran valores de keys. Los modelos LLM también rotan en `translate()`: ante 429 o 404 de Groq se prueba el siguiente modelo en orden — `openai/gpt-oss-20b`, `openai/gpt-oss-120b` y `qwen/qwen3.8-27b` — sin salirse de voz ni cortar la sesión; solo la frase en curso puede tardar unos segundos más.
 
 ## Correr local
 
