@@ -103,23 +103,37 @@ const MAX_BYTES = MAX_SECONDS * 48000 * 2 * 2; // PCM 48 kHz estéreo 16 bits
 const GROQ = 'https://api.groq.com/openai/v1';
 const targets = new Map(); // guildId -> idioma destino general
 const personalTargets = new Map(); // userId -> idioma destino personal (en memoria; se pierde al reiniciar)
-const sessions = new Map(); // guildId -> { textChannel, voiceChannel, voiceChannelId, adapterCreator, active:Set, onSpeak, transcript, startedAt, voiceOn, player, leaving, reconnecting }
+const sessions = new Map();
+const joining = new Set(); // guildIds con un /join en curso, para no duplicar sesiones // guildId -> { textChannel, voiceChannel, voiceChannelId, adapterCreator, active:Set, onSpeak, transcript, startedAt, voiceOn, player, leaving, reconnecting }
 // Auto-rejoin tras un reinicio del proceso (p. ej. si el decodificador Opus
 // tumba el proceso): se guarda la sesión activa en disco al hacer /join y se
 // borra al hacer /leave; al arrancar, si hay sesión guardada y el canal de voz
 // sigue con gente, el bot vuelve a entrar solo. Sobrevive a un reinicio del
 // proceso en la misma instancia; un redeploy (contenedor nuevo) lo pierde.
 const SESSION_STATE_FILE = new URL('./session-state.json', import.meta.url);
-function saveSessionState(session) {
+function loadSessionStates() {
   try {
-    fs.writeFileSync(SESSION_STATE_FILE, JSON.stringify({ guildId: session.textChannel.guildId, voiceChannelId: session.voiceChannelId, textChannelId: session.textChannel.id }));
+    const data = JSON.parse(fs.readFileSync(SESSION_STATE_FILE, 'utf-8'));
+    if (data?.guildId) return { [data.guildId]: data }; // formato antiguo: una sola sesión
+    return data && typeof data === 'object' ? data : {};
+  } catch { return {}; }
+}
+function writeSessionStates(states) {
+  try {
+    if (Object.keys(states).length) fs.writeFileSync(SESSION_STATE_FILE, JSON.stringify(states));
+    else fs.unlinkSync(SESSION_STATE_FILE);
   } catch (e) { console.error('No pude guardar la sesión:', e.message); }
 }
-function clearSessionState() {
-  try { fs.unlinkSync(SESSION_STATE_FILE); } catch {}
+function saveSessionState(session) {
+  const states = loadSessionStates();
+  states[session.textChannel.guildId] = { guildId: session.textChannel.guildId, voiceChannelId: session.voiceChannelId, textChannelId: session.textChannel.id };
+  writeSessionStates(states);
 }
-function loadSessionState() {
-  try { return JSON.parse(fs.readFileSync(SESSION_STATE_FILE, 'utf-8')); } catch { return null; }
+function clearSessionState(guildId) {
+  if (!guildId) { try { fs.unlinkSync(SESSION_STATE_FILE); } catch {} return; }
+  const states = loadSessionStates();
+  delete states[guildId];
+  writeSessionStates(states);
 }
 // Reconexión automática de voz: esperas crecientes entre intentos (2s, 5s, 10s, 20s, 30s), hasta 5 intentos.
 const RECONNECT_DELAYS_MS = [2000, 5000, 10000, 20000, 30000];
@@ -397,6 +411,7 @@ async function handleDisconnect(oldConnection, guildId, session) {
   }
   session.reconnecting = false;
   sessions.delete(guildId);
+  clearSessionState(guildId);
   try { oldConnection.destroy(); } catch {}
   try { session.player?.stop?.(); } catch {}
   try {
@@ -473,27 +488,28 @@ const commands = [
 client.once(Events.ClientReady, async (c) => {
   console.log(`Conectado como ${c.user.tag}`);
   await c.application.commands.set(commands);
-  // Auto-rejoin: si el proceso se reinició con una sesión activa guardada,
-  // volver a entrar al mismo canal de voz si sigue habiendo gente.
-  const saved = loadSessionState();
-  if (!saved?.guildId || !saved?.voiceChannelId || !saved?.textChannelId) return;
-  try {
-    const guild = await c.guilds.fetch(saved.guildId);
-    const voiceChannel = await guild.channels.fetch(saved.voiceChannelId).catch(() => null);
-    const textChannel = await guild.channels.fetch(saved.textChannelId).catch(() => null);
-    if (!voiceChannel?.isVoiceBased() || !textChannel?.isTextBased()) { clearSessionState(); return; }
-    const members = voiceChannel.members.filter((m) => !m.user.bot);
-    if (!members.size) { console.log('Auto-rejoin: canal de voz vacío, no entro.'); clearSessionState(); return; }
-    const connection = joinVoiceChannel({ channelId: voiceChannel.id, guildId: guild.id, adapterCreator: guild.voiceAdapterCreator, selfDeaf: false });
-    await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
-    const session = createSession(textChannel, voiceChannel, guild.voiceAdapterCreator);
-    sessions.set(guild.id, session);
-    attachConnection(connection, guild.id, session);
-    await textChannel.send(`Volví a entrar a **${voiceChannel.name}** solo después de un reinicio. Traduzco a **${targets.get(guild.id) || DEFAULT_TARGET}** aquí.`);
-    console.log(`Auto-rejoin: entré a ${voiceChannel.name} (${guild.id}).`);
-  } catch (e) {
-    console.error('Auto-rejoin falló:', e.message);
-    clearSessionState();
+  // Auto-rejoin: si el proceso se reinició con sesiones activas guardadas,
+  // volver a entrar a cada canal de voz si sigue habiendo gente.
+  for (const saved of Object.values(loadSessionStates())) {
+    if (!saved?.guildId || !saved?.voiceChannelId || !saved?.textChannelId) continue;
+    try {
+      const guild = await c.guilds.fetch(saved.guildId);
+      const voiceChannel = await guild.channels.fetch(saved.voiceChannelId).catch(() => null);
+      const textChannel = await guild.channels.fetch(saved.textChannelId).catch(() => null);
+      if (!voiceChannel?.isVoiceBased() || !textChannel?.isTextBased()) { clearSessionState(saved.guildId); continue; }
+      const members = voiceChannel.members.filter((m) => !m.user.bot);
+      if (!members.size) { console.log('Auto-rejoin: canal de voz vacío, no entro.'); clearSessionState(saved.guildId); continue; }
+      const connection = joinVoiceChannel({ channelId: voiceChannel.id, guildId: guild.id, adapterCreator: guild.voiceAdapterCreator, selfDeaf: false });
+      await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
+      const session = createSession(textChannel, voiceChannel, guild.voiceAdapterCreator);
+      sessions.set(guild.id, session);
+      attachConnection(connection, guild.id, session);
+      await textChannel.send(`Volví a entrar a **${voiceChannel.name}** solo después de un reinicio. Traduzco a **${targets.get(guild.id) || DEFAULT_TARGET}** aquí.`);
+      console.log(`Auto-rejoin: entré a ${voiceChannel.name} (${guild.id}).`);
+    } catch (e) {
+      console.error('Auto-rejoin falló:', e.message);
+      clearSessionState(saved.guildId);
+    }
   }
 });
 
@@ -552,7 +568,7 @@ async function handleInteraction(i) {
     if (s) s.leaving = true;
     if (s) conn.receiver.speaking.off('start', s.onSpeak);
     sessions.delete(i.guildId);
-    clearSessionState();
+    clearSessionState(i.guildId);
     s?.player?.stop?.();
     conn.destroy();
     if (s && s.transcript.length) { await i.editReply(`Listo, salí del canal. Revisa la transcripción en <#${s.textChannel.id}>.`); } else { await i.editReply('Listo, salí del canal.'); }
@@ -589,7 +605,8 @@ async function handleInteraction(i) {
   if (i.commandName === 'join') {
     const channel = i.member?.voice?.channel;
     if (!channel) return i.reply({ content: 'Primero entra a un canal de voz.', ephemeral: true });
-    if (sessions.has(i.guildId)) return i.reply({ content: 'Ya estoy traduciendo aquí.', ephemeral: true });
+    if (sessions.has(i.guildId) || joining.has(i.guildId)) return i.reply({ content: 'Ya estoy traduciendo aquí.', ephemeral: true });
+    joining.add(i.guildId);
     await i.deferReply();
     try {
       const connection = joinVoiceChannel({ channelId: channel.id, guildId: i.guildId, adapterCreator: i.guild.voiceAdapterCreator, selfDeaf: false });
@@ -607,12 +624,14 @@ async function handleInteraction(i) {
       sessions.set(i.guildId, session);
       saveSessionState(session);
       attachConnection(connection, i.guildId, session);
+      joining.delete(i.guildId);
       await i.editReply(`Escuchando en **${channel.name}**. Traduzco a **${targets.get(i.guildId) || DEFAULT_TARGET}** en <#${textChannel.id}>. Cambia con /idioma. Si configuraste tu idioma personal con /mi-idioma o por DM, también te llegará por DM en ese idioma.`);
     } catch (e) {
       console.error('No pude unirme a voz:', e);
       getVoiceConnection(i.guildId)?.destroy();
       sessions.delete(i.guildId);
-      clearSessionState();
+      clearSessionState(i.guildId);
+      joining.delete(i.guildId);
       await i.editReply('No pude conectarme al canal de voz. Revisa los permisos Connect y Speak.');
     }
   }
