@@ -1,7 +1,9 @@
 // VoxBot: traduce voz a texto en tiempo real en canales de voz de Discord.
 // Flujo: voz -> Groq Whisper -> Groq LLM -> canal de texto + Azure Speech (voz).
-// Respaldo gratis sin llave si Groq se satura: OVH anónimo (Whisper/Llama y otros),
-// luego MyMemory y Pollinations para traducción. OVH anónimo: 2 peticiones/min/IP/modelo.
+// Respaldos gratis si Groq se satura: OVH anónimo (Whisper/Llama y otros),
+// Cloudflare/Deepgram/AssemblyAI/Speechmatics/Gladia para voz si sus llaves
+// están en Render, y Azure Translator/Z.AI/MyMemory/Pollinations para traducción.
+// Ninguna llave va en el código ni en chat: solo variables de entorno de Render.
 import 'dotenv/config';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -116,6 +118,75 @@ function noteOvhFailure(model, response) {
     console.error(`[OVH] ${model} en pausa ${seconds}s (429)`);
   }
 }
+
+// ---------- respaldos gratis con llave en Render (opcionales) ----------
+// Todas las variables aceptan varias llaves separadas por coma para rotarlas.
+// Sin la variable, el proveedor se salta solo; nunca se pide tarjeta en código.
+const envList = (...names) => [...new Set(names.flatMap((n) => (process.env[n] || '').split(',')).map((v) => v.trim()).filter(Boolean))];
+const DEEPGRAM_KEYS = envList('DEEPGRAM_API_KEYS', 'DEEPGRAM_API_KEY');
+const ASSEMBLYAI_KEYS = envList('ASSEMBLYAI_API_KEYS', 'ASSEMBLYAI_API_KEY');
+const SPEECHMATICS_KEYS = envList('SPEECHMATICS_API_KEYS', 'SPEECHMATICS_API_KEY');
+const GLADIA_KEYS = envList('GLADIA_API_KEYS', 'GLADIA_API_KEY');
+const ZAI_KEYS = envList('ZAI_API_KEYS', 'ZAI_API_KEY');
+const AZURE_TRANSLATOR_KEYS = envList('AZURE_TRANSLATOR_KEYS', 'AZURE_TRANSLATOR_KEY');
+const AZURE_TRANSLATOR_REGION = (process.env.AZURE_TRANSLATOR_REGION || process.env.AZURE_SPEECH_REGION || '').trim();
+const CLOUDFLARE_ACCOUNTS = envList('CLOUDFLARE_ACCOUNT_IDS', 'CLOUDFLARE_ACCOUNT_ID');
+const CLOUDFLARE_TOKENS = envList('CLOUDFLARE_API_TOKENS', 'CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_WORKERS_AI_TOKEN');
+const CLOUDFLARE_PAIRS = CLOUDFLARE_TOKENS.map((token, i) => ({ token, account: CLOUDFLARE_ACCOUNTS[i] || CLOUDFLARE_ACCOUNTS[0] || '' })).filter((x) => x.account);
+const SPEECHMATICS_URL = (process.env.SPEECHMATICS_API_URL || 'https://asr.api.speechmatics.com/v2').replace(/\/$/, '');
+for (const [name, keys] of [['Deepgram', DEEPGRAM_KEYS], ['Cloudflare', CLOUDFLARE_PAIRS], ['AssemblyAI', ASSEMBLYAI_KEYS], ['Speechmatics', SPEECHMATICS_KEYS], ['Gladia', GLADIA_KEYS], ['Azure Translator', AZURE_TRANSLATOR_KEYS], ['Z.AI', ZAI_KEYS]]) {
+  if (keys.length) console.log(`${name}: ${keys.length} llave(s) de respaldo cargadas.`);
+}
+const providerIndex = new Map();
+const providerBlockedUntil = new Map();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+class ProviderError extends Error {
+  constructor(provider, status, detail = '') {
+    super(`${provider} ${status}${detail ? `: ${String(detail).slice(0, 200)}` : ''}`);
+    this.status = status;
+    this.retryAfter = 0;
+  }
+}
+async function providerJson(provider, response) {
+  const text = await response.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch {}
+  if (!response.ok) {
+    const error = new ProviderError(provider, response.status, json?.error?.message || json?.message || json?.detail || text);
+    error.retryAfter = Number(response.headers.get('retry-after')) || 0;
+    throw error;
+  }
+  return json;
+}
+// Rota llaves en cada uso. 401/403 pausa esa llave 1 h, 402 (crédito agotado)
+// 24 h y 429 lo que pida el proveedor (1 h si no lo dice). Otros errores
+// prueban la siguiente llave sin pausarla.
+async function withKeyPool(provider, keys, fn) {
+  if (!keys.length) throw new Error(`${provider}: sin llave configurada`);
+  let lastError;
+  const first = providerIndex.get(provider) || 0;
+  for (let i = 0; i < keys.length; i++) {
+    const idx = (first + i) % keys.length;
+    const slot = `${provider}:${idx}`;
+    if (Date.now() < (providerBlockedUntil.get(slot) || 0)) continue;
+    try {
+      const out = await fn(keys[idx], idx);
+      providerIndex.set(provider, (idx + 1) % keys.length);
+      return out;
+    } catch (e) {
+      lastError = e;
+      const status = e.status || 0;
+      if ([401, 402, 403, 429].includes(status)) {
+        const seconds = status === 402 ? 86400 : status === 429 ? (e.retryAfter || 3600) : 3600;
+        providerBlockedUntil.set(slot, Date.now() + seconds * 1000);
+        console.error(`[${provider}] llave #${idx} en pausa ${seconds}s (${status})`);
+      }
+      if (e.noRotate) break; // trabajo ya creado: no duplicarlo con otra llave
+    }
+  }
+  throw lastError || new Error(`${provider}: todas las llaves están en pausa`);
+}
+
 const DEFAULT_TARGET = process.env.DEFAULT_TARGET || 'español';
 // Canal de texto fijo para la transcripción/traducciones (p. ej. #bot-commands).
 // Si está configurado, /join manda todo ahí sin importar desde qué canal se invoque.
@@ -246,7 +317,118 @@ function wav(pcm) {
   return Buffer.concat([h, pcm]);
 }
 
-// ---------- Groq ----------
+// ---------- Groq y respaldos de voz ----------
+
+async function transcribeDeepgram(mono) {
+  return withKeyPool('Deepgram', DEEPGRAM_KEYS, async (key) => {
+    const url = 'https://api.deepgram.com/v1/listen?model=nova-3-general&detect_language=true&smart_format=true&mip_opt_out=true';
+    const r = await fetch(url, { method: 'POST', headers: { Authorization: `Token ${key}`, 'Content-Type': 'audio/wav' }, body: wav(mono), signal: AbortSignal.timeout(30000) });
+    const j = await providerJson('Deepgram', r);
+    const channel = j.results?.channels?.[0];
+    const text = channel?.alternatives?.[0]?.transcript?.trim() || '';
+    console.log('[STT] Respaldo Deepgram OK');
+    return { text, lang: channel?.detected_language || '?' };
+  });
+}
+
+let cloudflareModelIndex = 0;
+async function transcribeCloudflare(mono) {
+  const models = ['@cf/openai/whisper-large-v3-turbo', '@cf/openai/whisper'];
+  const model = models[cloudflareModelIndex++ % models.length];
+  return withKeyPool('Cloudflare', CLOUDFLARE_PAIRS, async ({ account, token }) => {
+    const audio = wav(mono);
+    const body = model.endsWith('turbo') ? { audio: audio.toString('base64') } : { audio: [...audio] };
+    const r = await fetch(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(account)}/ai/run/${model}`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(30000) });
+    const j = await providerJson('Cloudflare', r);
+    const result = j.result || j;
+    const text = (result.text || result.transcription || '').trim();
+    console.log(`[STT] Respaldo Cloudflare ${model} OK`);
+    return { text, lang: result.transcription_info?.language || result.language || '?' };
+  });
+}
+
+async function transcribeAssemblyAI(mono) {
+  return withKeyPool('AssemblyAI', ASSEMBLYAI_KEYS, async (key) => {
+    const headers = { authorization: key };
+    const up = await fetch('https://api.assemblyai.com/v2/upload', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/octet-stream' }, body: wav(mono), signal: AbortSignal.timeout(30000) });
+    const uploaded = await providerJson('AssemblyAI', up);
+    const created = await fetch('https://api.assemblyai.com/v2/transcript', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ audio_url: uploaded.upload_url, speech_models: ['universal-2'], language_detection: true }), signal: AbortSignal.timeout(30000) });
+    const job = await providerJson('AssemblyAI', created);
+    try {
+      for (let i = 0; i < 45; i++) {
+        await sleep(1000);
+        const r = await fetch(`https://api.assemblyai.com/v2/transcript/${encodeURIComponent(job.id)}`, { headers, signal: AbortSignal.timeout(15000) });
+        const j = await providerJson('AssemblyAI', r);
+        if (j.status === 'completed') { console.log('[STT] Respaldo AssemblyAI OK'); return { text: (j.text || '').trim(), lang: j.language_code || '?' }; }
+        if (j.status === 'error') throw new Error(`AssemblyAI: ${j.error || 'error de transcripción'}`);
+      }
+      throw new Error('AssemblyAI: tiempo de espera agotado');
+    } catch (e) { e.noRotate = true; throw e; }
+  });
+}
+
+async function transcribeSpeechmatics(mono) {
+  return withKeyPool('Speechmatics', SPEECHMATICS_KEYS, async (key) => {
+    const headers = { Authorization: `Bearer ${key}` };
+    const form = new FormData();
+    form.append('data_file', new Blob([wav(mono)], { type: 'audio/wav' }), 'audio.wav');
+    form.append('config', JSON.stringify({ type: 'transcription', transcription_config: { model: 'enhanced', language: 'auto' }, language_identification_config: { expected_languages: ['pl', 'es', 'en', 'ru', 'uk', 'tr', 'ro', 'de', 'fr', 'it', 'pt'], low_confidence_action: 'allow' } }));
+    const created = await fetch(`${SPEECHMATICS_URL}/jobs`, { method: 'POST', headers, body: form, signal: AbortSignal.timeout(30000) });
+    const job = await providerJson('Speechmatics', created);
+    const id = job.id || job.job?.id;
+    if (!id) throw new Error('Speechmatics: respuesta sin id de trabajo');
+    try {
+      for (let i = 0; i < 45; i++) {
+        await sleep(1000);
+        const statusResponse = await fetch(`${SPEECHMATICS_URL}/jobs/${encodeURIComponent(id)}`, { headers, signal: AbortSignal.timeout(15000) });
+        const statusJson = await providerJson('Speechmatics', statusResponse);
+        const status = statusJson.job?.status || statusJson.status;
+        if (status === 'done') break;
+        if (['rejected', 'deleted', 'expired'].includes(status)) throw new Error(`Speechmatics: trabajo ${status}`);
+        if (i === 44) throw new Error('Speechmatics: tiempo de espera agotado');
+      }
+      const r = await fetch(`${SPEECHMATICS_URL}/jobs/${encodeURIComponent(id)}/transcript?format=json-v2`, { headers, signal: AbortSignal.timeout(15000) });
+      const j = await providerJson('Speechmatics', r);
+      let text = '';
+      let lang = '?';
+      for (const item of j.results || []) {
+        const alt = item.alternatives?.[0];
+        if (!alt?.content) continue;
+        if (lang === '?' && alt.language) lang = alt.language;
+        text += item.type === 'punctuation' ? alt.content : `${text && !text.endsWith(' ') ? ' ' : ''}${alt.content}`;
+      }
+      console.log('[STT] Respaldo Speechmatics OK');
+      return { text: text.trim(), lang };
+    } catch (e) { e.noRotate = true; throw e; }
+  });
+}
+
+async function transcribeGladia(mono) {
+  return withKeyPool('Gladia', GLADIA_KEYS, async (key) => {
+    const headers = { 'x-gladia-key': key };
+    const form = new FormData();
+    form.append('audio', new Blob([wav(mono)], { type: 'audio/wav' }), 'audio.wav');
+    const up = await fetch('https://api.gladia.io/v2/upload', { method: 'POST', headers, body: form, signal: AbortSignal.timeout(30000) });
+    const uploaded = await providerJson('Gladia', up);
+    const created = await fetch('https://api.gladia.io/v2/pre-recorded', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ audio_url: uploaded.audio_url, model: 'solaria-1', language_config: { languages: ['pl', 'es', 'en', 'ru', 'uk', 'tr', 'ro', 'de', 'fr', 'it', 'pt'], code_switching: true } }), signal: AbortSignal.timeout(30000) });
+    const job = await providerJson('Gladia', created);
+    try {
+      for (let i = 0; i < 45; i++) {
+        await sleep(1000);
+        const r = await fetch(`https://api.gladia.io/v2/pre-recorded/${encodeURIComponent(job.id)}`, { headers, signal: AbortSignal.timeout(15000) });
+        const j = await providerJson('Gladia', r);
+        if (j.status === 'done') {
+          const transcription = j.result?.transcription || {};
+          console.log('[STT] Respaldo Gladia OK');
+          return { text: (transcription.full_transcript || '').trim(), lang: transcription.languages?.[0] || '?' };
+        }
+        if (j.status === 'error') throw new Error(`Gladia: ${j.error_code || 'error de transcripción'}`);
+      }
+      throw new Error('Gladia: tiempo de espera agotado');
+    } catch (e) { e.noRotate = true; throw e; }
+  });
+}
+
 async function transcribe(mono) {
   let lastError;
   for (const model of rotateModels(STT_MODELS, sttModelIndex++)) {
@@ -289,6 +471,18 @@ async function transcribe(mono) {
       console.error(`[STT] OVH ${model} falló: ${e.message}`);
     }
   }
+  // Respaldos con crédito gratis, en orden de conservarlo: primero la cuota
+  // diaria de Cloudflare, luego los créditos grandes y al final los demás.
+  for (const [name, fn] of [
+    ['Cloudflare', transcribeCloudflare],
+    ['Deepgram', transcribeDeepgram],
+    ['AssemblyAI', transcribeAssemblyAI],
+    ['Speechmatics', transcribeSpeechmatics],
+    ['Gladia', transcribeGladia],
+  ]) {
+    try { return await fn(mono); }
+    catch (e) { lastError = e; if (!/sin llave configurada/.test(e.message)) console.error(`[STT] Respaldo ${name} falló: ${e.message}`); }
+  }
   throw lastError || new Error('STT: no hay modelos disponibles');
 }
 
@@ -307,6 +501,39 @@ const LANG_CODES = {
 };
 const langCode = (lang) => LANG_CODES[String(lang || '').trim().toLowerCase()] || null;
 const translationPrompt = (target) => `Eres un traductor. Traduce el texto del usuario al idioma: ${target}. Responde SOLO con la traducción, sin comentarios. La respuesta debe estar SIEMPRE y SOLO en ese idioma, nunca en ruso ni en ningún otro idioma salvo que ese sea el idioma destino; aunque el texto original parezca ruso o polaco, traduce solo al idioma destino. Si ya está en ese idioma, devuélvelo igual.`;
+
+
+async function translateAzure(text, target, sourceLang) {
+  const dest = langCode(target);
+  if (!dest) throw new Error('Azure Translator: idioma destino no mapeado');
+  return withKeyPool('Azure Translator', AZURE_TRANSLATOR_KEYS, async (key) => {
+    const source = langCode(sourceLang);
+    const params = new URLSearchParams({ 'api-version': '3.0', to: dest });
+    if (source && source !== dest) params.set('from', source);
+    const headers = { 'Ocp-Apim-Subscription-Key': key, 'Content-Type': 'application/json' };
+    if (AZURE_TRANSLATOR_REGION) headers['Ocp-Apim-Subscription-Region'] = AZURE_TRANSLATOR_REGION;
+    const r = await fetch(`https://api.cognitive.microsofttranslator.com/translate?${params}`, { method: 'POST', headers, body: JSON.stringify([{ Text: text }]), signal: AbortSignal.timeout(20000) });
+    const j = await providerJson('Azure Translator', r);
+    const out = j?.[0]?.translations?.[0]?.text?.trim();
+    if (!out) throw new Error('Azure Translator: respuesta vacía');
+    console.log('[LLM] Respaldo Azure Translator OK');
+    return out;
+  });
+}
+
+let zaiModelIndex = 0;
+async function translateZai(text, target) {
+  const models = ['glm-4.7-flash', 'glm-4.5-flash'];
+  const model = models[zaiModelIndex++ % models.length];
+  return withKeyPool('Z.AI', ZAI_KEYS, async (key) => {
+    const r = await fetch('https://api.z.ai/api/paas/v4/chat/completions', { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, temperature: 0, max_tokens: 1024, messages: [{ role: 'system', content: translationPrompt(target) }, { role: 'user', content: text }] }), signal: AbortSignal.timeout(30000) });
+    const j = await providerJson('Z.AI', r);
+    const out = j.choices?.[0]?.message?.content?.trim();
+    if (!out) throw new Error('Z.AI: respuesta vacía');
+    console.log(`[LLM] Respaldo Z.AI ${model} OK`);
+    return out;
+  });
+}
 
 async function translateOvh(text, target) {
   let lastError;
@@ -397,11 +624,13 @@ async function translate(text, target, sourceLang = null) {
   }
   for (const [name, fn] of [
     ['OVH', () => translateOvh(text, target)],
+    ['Azure Translator', () => translateAzure(text, target, sourceLang)],
+    ['Z.AI', () => translateZai(text, target)],
     ['MyMemory', () => translateMyMemory(text, target, sourceLang)],
     ['Pollinations', () => translatePollinations(text, target)],
   ]) {
     try { return await fn(); }
-    catch (e) { lastError = e; console.error(`[LLM] Respaldo ${name} falló: ${e.message}`); }
+    catch (e) { lastError = e; if (!/sin llave configurada/.test(e.message)) console.error(`[LLM] Respaldo ${name} falló: ${e.message}`); }
   }
   throw lastError || new Error('LLM: no hay modelos disponibles');
 }
@@ -746,10 +975,10 @@ async function handleInteraction(i) {
     const personal = personalTargets.get(i.user.id);
     const personalLine = `Tu idioma personal: **${personal || 'sin configurar (usa /mi-idioma o mándame un DM)'}**`;
     const keys = GROQ_KEYS.length;
-    if (!session) return i.reply({ content: `No estoy en un canal de voz.\nIdioma destino: **${target}**\n${personalLine}\nVoz: off\nKeys de Groq cargadas: ${keys}`, ephemeral: true });
+    if (!session) return i.reply({ content: `No estoy en un canal de voz.\nIdioma destino: **${target}**\n${personalLine}\nVoz: off\nKeys de Groq cargadas: ${keys} · Respaldos voz: Cloudflare ${CLOUDFLARE_PAIRS.length}, Deepgram ${DEEPGRAM_KEYS.length}, AssemblyAI ${ASSEMBLYAI_KEYS.length}, Speechmatics ${SPEECHMATICS_KEYS.length}, Gladia ${GLADIA_KEYS.length}`, ephemeral: true });
     const mins = Math.floor((Date.now() - session.startedAt.getTime()) / 60000);
     const speakers = new Set(session.transcript.map((l) => l.name)).size;
-    return i.reply({ content: `En voz: **${session.voiceChannel || 'sí'}**\nIdioma destino: **${target}**\n${personalLine}\nVoz: ${session.voiceOn ? 'on' : 'off'}\nSesión: ${mins} min (desde ${session.startedAt.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })})\nLíneas traducidas: ${session.transcript.length}\nPersonas que han hablado: ${speakers}\nKeys de Groq cargadas: ${keys}`, ephemeral: true });
+    return i.reply({ content: `En voz: **${session.voiceChannel || 'sí'}**\nIdioma destino: **${target}**\n${personalLine}\nVoz: ${session.voiceOn ? 'on' : 'off'}\nSesión: ${mins} min (desde ${session.startedAt.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })})\nLíneas traducidas: ${session.transcript.length}\nPersonas que han hablado: ${speakers}\nKeys de Groq cargadas: ${keys} · Respaldos voz: Cloudflare ${CLOUDFLARE_PAIRS.length}, Deepgram ${DEEPGRAM_KEYS.length}, AssemblyAI ${ASSEMBLYAI_KEYS.length}, Speechmatics ${SPEECHMATICS_KEYS.length}, Gladia ${GLADIA_KEYS.length}`, ephemeral: true });
   }
   if (i.commandName === 'resumen') {
     const session = sessions.get(i.guildId);

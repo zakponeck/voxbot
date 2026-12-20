@@ -1,6 +1,6 @@
 # VoxBot — Desarrollado por zakponeck
 
-Bot de Discord para transcribir y traducir voz con Groq y respaldos gratuitos sin llave.
+Bot de Discord para transcribir y traducir voz con Groq y respaldos gratuitos.
 
 Entra a tu canal de voz, escucha a cada persona, transcribe con Whisper (Groq) y publica la traducción en el canal de texto donde usaste `/join`.
 
@@ -62,6 +62,8 @@ node index.js
 
 - Discord exige cifrado DAVE en voz. Por eso este bot usa discord.js con `@discordjs/voice` y `@snazzah/davey`; py-cord (Python) aún no se conecta a voz.
 - Ignora silencios y ruido bajo para no inventar texto.
-- Si Groq se satura, el bot desborda a OVHcloud AI Endpoints anónimo (sin cuenta ni llave; 2 peticiones/minuto por IP y modelo, con cubeta local por modelo): Whisper turbo/v3 para transcribir y Llama 3.3 70B, GPT-OSS 120B/20B, Qwen3.8/Qwen3.6 y Mistral Small para traducir, rotando modelos. Si también falla, traducción prueba MyMemory anónimo (5,000 caracteres/día por IP) y Pollinations Classic anónimo (1 respuesta cada 45 s, 100/día por IP). Son respaldos de emergencia: su cuota es por IP y puede estar compartida en Render.
+- Si Groq se satura, el bot desborda a OVHcloud AI Endpoints anónimo (sin cuenta ni llave; 2 peticiones/minuto por IP y modelo, con cubeta local por modelo): Whisper turbo/v3 para transcribir y Llama 3.3 70B, GPT-OSS 120B/20B, Qwen3.8/Qwen3.6 y Mistral Small para traducir, rotando modelos.
+- Respaldos de voz con crédito gratis (opcionales; sin su variable en Render se saltan solos y ninguna llave va en código ni chat): Cloudflare Workers AI (`CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`, cuota diaria gratis), Deepgram (`DEEPGRAM_API_KEY`, crédito gratis sin tarjeta), AssemblyAI (`ASSEMBLYAI_API_KEY`), Speechmatics (`SPEECHMATICS_API_KEY`; `SPEECHMATICS_API_URL` solo si la cuenta usa otra región) y Gladia (`GLADIA_API_KEY`). Todas aceptan varias llaves separadas por coma (`..._API_KEYS`) y rotan en cada uso; 401/403 pausa esa llave 1 h, 402 la pausa 24 h y 429 respeta `retry-after`. Orden tras Groq/OVH: Cloudflare, Deepgram, AssemblyAI, Speechmatics, Gladia, para conservar los créditos.
+- Respaldos de traducción tras OVH: Azure Translator F0 (`AZURE_TRANSLATOR_KEY` + `AZURE_TRANSLATOR_REGION`), Z.AI GLM Flash gratis (`ZAI_API_KEY`, rota `glm-4.7-flash`/`glm-4.5-flash`), MyMemory anónimo (5,000 caracteres/día por IP) y Pollinations Classic anónimo (1 respuesta cada 45 s, 100/día por IP). `/estado` muestra cuántas llaves de respaldo de voz hay cargadas, nunca sus valores.
 - Latencia típica: 2–4 s después de que alguien termina de hablar.
 - Reconexión automática de voz: si la conexión se cae, el bot reintenta volver solo al mismo canal (2s, 5s, 10s, 20s, 30s; hasta 5 intentos) conservando la sesión —canal de texto, idioma, voz on/off, transcripción, hora de inicio y líneas—; con /leave no reconecta. Si agota los intentos, borra la sesión y avisa en el canal de texto.
