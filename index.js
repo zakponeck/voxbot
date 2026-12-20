@@ -79,7 +79,14 @@ async function groqRequest(model, makeRequest) {
 // Cada modelo Whisper tiene su propia cuota por organización: si turbo
 // devuelve 429 en todas las keys, whisper-large-v3 es un segundo cupo.
 const STT_MODELS = [...new Set([process.env.STT_MODEL || 'whisper-large-v3-turbo', 'whisper-large-v3'])];
-const LLM_MODELS = [...new Set([process.env.LLM_MODEL || 'openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b'])]; // Rotación de modelos LLM, en orden: ante 429 o 404 de Groq, translate() prueba el siguiente modelo con las mismas keys.
+const LLM_MODELS = [...new Set([process.env.LLM_MODEL || 'openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-safeguard-20b'])]; // Rotación de modelos LLM, en orden: ante 429 o 404 de Groq, translate() prueba el siguiente modelo con las mismas keys.
+// Rotación de modelos en cada petición (además de rotar keys): reparte la cuota
+// gratuita por modelo antes de llegar a 429, en vez de quemar siempre el primero.
+// safeguard-20b queda siempre al final: es de moderación y solo 3 RPM, último respaldo.
+let sttModelIndex = 0;
+let llmModelIndex = 0;
+const rotateModels = (models, start) => models.map((_, i) => models[(start + i) % models.length]);
+const llmRotation = () => [...rotateModels(LLM_MODELS.slice(0, -1), llmModelIndex++), LLM_MODELS[LLM_MODELS.length - 1]];
 const DEFAULT_TARGET = process.env.DEFAULT_TARGET || 'español';
 // Canal de texto fijo para la transcripción/traducciones (p. ej. #bot-commands).
 // Si está configurado, /join manda todo ahí sin importar desde qué canal se invoque.
@@ -213,7 +220,7 @@ function wav(pcm) {
 // ---------- Groq ----------
 async function transcribe(mono) {
   let lastError;
-  for (const model of STT_MODELS) {
+  for (const model of rotateModels(STT_MODELS, sttModelIndex++)) {
     try {
       const r = await groqRequest(model, (key) => {
         const form = new FormData();
@@ -230,8 +237,8 @@ async function transcribe(mono) {
       return { text: text.trim(), lang: j.language || '?' };
     } catch (e) {
       lastError = e;
-      if (!/^Groq 429:/.test(e.message || '')) throw e;
-      console.error(`[STT] ${model} devolvió 429 en todas las keys; probando el siguiente modelo...`);
+      if (!/^(Groq|STT) (429|403|404):/.test(e.message || '')) throw e;
+      console.error(`[STT] ${model} no disponible en las keys; probando el siguiente modelo...`);
     }
   }
   throw lastError || new Error('STT: no hay modelos disponibles');
@@ -239,15 +246,15 @@ async function transcribe(mono) {
 
 async function translate(text, target) {
   let lastError;
-  for (const model of LLM_MODELS) {
+  for (const model of llmRotation()) {
     try {
       const r = await groqRequest(model, (key) => fetch(`${GROQ}/chat/completions`, { method: 'POST', signal: AbortSignal.timeout(20000), headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, temperature: 0, ...(model.startsWith('openai/gpt-oss-') ? { max_completion_tokens: 1024, reasoning_effort: 'low' } : {}), messages: [{ role: 'system', content: `Eres un traductor. Traduce el texto del usuario al idioma: ${target}. ` + 'Responde SOLO con la traducción, sin comentarios.' + 'La respuesta debe estar SIEMPRE y SOLO en ese idioma, nunca en ruso ni en ningún otro idioma salvo que ese sea el idioma destino; aunque el texto original parezca ruso o polaco, traduce solo al idioma destino. ' + 'Si ya está en ese idioma, devuélvelo igual.' }, { role: 'user', content: text }] }) }));
       if (r.ok) { const j = await r.json(); return j.choices[0].message.content.trim(); }
       lastError = new Error(`LLM ${r.status}: ${await r.text()}`);
-      if (r.status !== 429 && r.status !== 404) throw lastError;
+      if (r.status !== 429 && r.status !== 404 && r.status !== 403) throw lastError;
       console.error(`[LLM] ${model} devolvió ${r.status}; probando el siguiente modelo...`);
     } catch (e) {
-      if (!/^(Groq|LLM) 429:/.test(e.message || '')) throw e;
+      if (!/^(Groq|LLM) (429|403|404):/.test(e.message || '')) throw e;
       lastError = e;
       console.error(`[LLM] ${model} devolvió 429 en todas las keys; probando el siguiente modelo...`);
     }
@@ -260,15 +267,15 @@ async function translate(text, target) {
 async function summarize(session, target) {
   const lines = session.transcript.slice(-150).map((l) => `${l.name}: ${l.translated || l.text}`).join('\n').slice(-6000);
   let lastError;
-  for (const model of LLM_MODELS) {
+  for (const model of llmRotation()) {
     try {
       const r = await groqRequest(model, (key) => fetch(`${GROQ}/chat/completions`, { method: 'POST', signal: AbortSignal.timeout(20000), headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, temperature: 0.3, ...(model.startsWith('openai/gpt-oss-') ? { max_completion_tokens: 1024, reasoning_effort: 'low' } : {}), messages: [{ role: 'system', content: `Eres un asistente que resume conversaciones de voz. Resume la conversación en el idioma: ${target}. Responde SOLO con el resumen en ese idioma, en pocas líneas: de qué se habló, puntos clave y acuerdos si los hay. Sin comentarios extra.` }, { role: 'user', content: lines }] }) }));
       if (r.ok) { const j = await r.json(); return j.choices[0].message.content.trim(); }
       lastError = new Error(`LLM ${r.status}: ${await r.text()}`);
-      if (r.status !== 429 && r.status !== 404) throw lastError;
+      if (r.status !== 429 && r.status !== 404 && r.status !== 403) throw lastError;
       console.error(`[LLM] ${model} devolvió ${r.status}; probando el siguiente modelo...`);
     } catch (e) {
-      if (!/^(Groq|LLM) 429:/.test(e.message || '')) throw e;
+      if (!/^(Groq|LLM) (429|403|404):/.test(e.message || '')) throw e;
       lastError = e;
       console.error(`[LLM] ${model} devolvió 429 en todas las keys; probando el siguiente modelo...`);
     }
