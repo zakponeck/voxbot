@@ -1,6 +1,6 @@
 # VoxBot — Desarrollado por zakponeck
 
-Bot de Discord para transcribir y traducir voz con Groq.
+Bot de Discord para transcribir y traducir voz con Groq y respaldos gratuitos sin llave.
 
 Entra a tu canal de voz, escucha a cada persona, transcribe con Whisper (Groq) y publica la traducción en el canal de texto donde usaste `/join`.
 
@@ -62,6 +62,6 @@ node index.js
 
 - Discord exige cifrado DAVE en voz. Por eso este bot usa discord.js con `@discordjs/voice` y `@snazzah/davey`; py-cord (Python) aún no se conecta a voz.
 - Ignora silencios y ruido bajo para no inventar texto.
-- Si te pasas del límite gratis de Groq verás errores 429 en los logs; el bot sigue vivo.
+- Si Groq se satura, el bot desborda a OVHcloud AI Endpoints anónimo (sin cuenta ni llave; 2 peticiones/minuto por IP y modelo, con cubeta local por modelo): Whisper turbo/v3 para transcribir y Llama 3.3 70B, GPT-OSS 120B/20B, Qwen3.8/Qwen3.6 y Mistral Small para traducir, rotando modelos. Si también falla, traducción prueba MyMemory anónimo (5,000 caracteres/día por IP) y Pollinations Classic anónimo (1 respuesta cada 45 s, 100/día por IP). Son respaldos de emergencia: su cuota es por IP y puede estar compartida en Render.
 - Latencia típica: 2–4 s después de que alguien termina de hablar.
 - Reconexión automática de voz: si la conexión se cae, el bot reintenta volver solo al mismo canal (2s, 5s, 10s, 20s, 30s; hasta 5 intentos) conservando la sesión —canal de texto, idioma, voz on/off, transcripción, hora de inicio y líneas—; con /leave no reconecta. Si agota los intentos, borra la sesión y avisa en el canal de texto.

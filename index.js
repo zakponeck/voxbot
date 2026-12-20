@@ -1,5 +1,7 @@
 // VoxBot: traduce voz a texto en tiempo real en canales de voz de Discord.
-// Flujo: voz -> Groq Whisper (transcripción) -> Groq LLM (traducción) -> canal de texto + Azure Speech (voz).
+// Flujo: voz -> Groq Whisper -> Groq LLM -> canal de texto + Azure Speech (voz).
+// Respaldo gratis sin llave si Groq se satura: OVH anónimo (Whisper/Llama y otros),
+// luego MyMemory y Pollinations para traducción. OVH anónimo: 2 peticiones/min/IP/modelo.
 import 'dotenv/config';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -87,6 +89,33 @@ let sttModelIndex = 0;
 let llmModelIndex = 0;
 const rotateModels = (models, start) => models.map((_, i) => models[(start + i) % models.length]);
 const llmRotation = () => [...rotateModels(LLM_MODELS.slice(0, -1), llmModelIndex++), LLM_MODELS[LLM_MODELS.length - 1]];
+
+// OVHcloud AI Endpoints anónimo: sin cuenta, sin llave y sin tarjeta.
+// Límite publicado: 2 peticiones/minuto por IP y por modelo. Se usa solo como
+// desbordamiento tras Groq y con cubeta local por modelo para no quemar reintentos.
+const OVH = 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1';
+const OVH_STT_MODELS = ['whisper-large-v3-turbo', 'whisper-large-v3'];
+const OVH_LLM_MODELS = ['Meta-Llama-3_3-70B-Instruct', 'gpt-oss-120b', 'Qwen3.8-27B', 'gpt-oss-20b', 'Qwen3.6-27B', 'Mistral-Small-3.2-24B-Instruct-2506'];
+let ovhSttIndex = 0;
+let ovhLlmIndex = 0;
+const ovhCalls = new Map(); // modelo -> marcas de tiempo de la última ventana de 60 s
+const ovhBlockedUntil = new Map();
+function reserveOvh(model) {
+  const now = Date.now();
+  if (now < (ovhBlockedUntil.get(model) || 0)) return false;
+  const recent = (ovhCalls.get(model) || []).filter((t) => now - t < 60000);
+  if (recent.length >= 2) { ovhCalls.set(model, recent); return false; }
+  recent.push(now);
+  ovhCalls.set(model, recent);
+  return true;
+}
+function noteOvhFailure(model, response) {
+  if (response?.status === 429) {
+    const seconds = Number(response.headers.get('retry-after')) || 60;
+    ovhBlockedUntil.set(model, Date.now() + seconds * 1000);
+    console.error(`[OVH] ${model} en pausa ${seconds}s (429)`);
+  }
+}
 const DEFAULT_TARGET = process.env.DEFAULT_TARGET || 'español';
 // Canal de texto fijo para la transcripción/traducciones (p. ej. #bot-commands).
 // Si está configurado, /join manda todo ahí sin importar desde qué canal se invoque.
@@ -237,27 +266,142 @@ async function transcribe(mono) {
       return { text: text.trim(), lang: j.language || '?' };
     } catch (e) {
       lastError = e;
-      if (!/^(Groq|STT) (429|403|404):/.test(e.message || '')) throw e;
-      console.error(`[STT] ${model} no disponible en las keys; probando el siguiente modelo...`);
+      console.error(`[STT] Groq ${model} no disponible; probando respaldo...`);
+    }
+  }
+  // Desbordamiento OVH anónimo, rotando sus dos modelos Whisper.
+  for (const model of rotateModels(OVH_STT_MODELS, ovhSttIndex++)) {
+    if (!reserveOvh(model)) continue;
+    try {
+      const form = new FormData();
+      form.append('file', new Blob([wav(mono)], { type: 'audio/wav' }), 'audio.wav');
+      form.append('model', model);
+      form.append('response_format', 'verbose_json');
+      form.append('temperature', '0');
+      const r = await fetch(`${OVH}/audio/transcriptions`, { method: 'POST', body: form, signal: AbortSignal.timeout(30000) });
+      if (!r.ok) { noteOvhFailure(model, r); throw new Error(`OVH STT ${r.status}: ${(await r.text()).slice(0, 200)}`); }
+      const j = await r.json();
+      const text = j.segments ? j.segments.filter((seg) => !(seg.no_speech_prob > 0.6 && seg.avg_logprob < -1)).map((seg) => seg.text).join('') : j.text || '';
+      console.log(`[STT] Respaldo OVH ${model} OK`);
+      return { text: text.trim(), lang: j.language || '?' };
+    } catch (e) {
+      lastError = e;
+      console.error(`[STT] OVH ${model} falló: ${e.message}`);
     }
   }
   throw lastError || new Error('STT: no hay modelos disponibles');
 }
 
-async function translate(text, target) {
+const LANG_CODES = {
+  espanol: 'es', español: 'es', spanish: 'es', es: 'es',
+  ingles: 'en', inglés: 'en', english: 'en', en: 'en',
+  polaco: 'pl', polish: 'pl', pl: 'pl',
+  turco: 'tr', turkish: 'tr', tr: 'tr',
+  rumano: 'ro', romanian: 'ro', ro: 'ro',
+  ruso: 'ru', russian: 'ru', ru: 'ru',
+  ucraniano: 'uk', ukrainian: 'uk', uk: 'uk',
+  aleman: 'de', alemán: 'de', german: 'de', de: 'de',
+  frances: 'fr', francés: 'fr', french: 'fr', fr: 'fr',
+  italiano: 'it', italian: 'it', it: 'it',
+  portugues: 'pt', portugués: 'pt', portuguese: 'pt', pt: 'pt',
+};
+const langCode = (lang) => LANG_CODES[String(lang || '').trim().toLowerCase()] || null;
+const translationPrompt = (target) => `Eres un traductor. Traduce el texto del usuario al idioma: ${target}. Responde SOLO con la traducción, sin comentarios. La respuesta debe estar SIEMPRE y SOLO en ese idioma, nunca en ruso ni en ningún otro idioma salvo que ese sea el idioma destino; aunque el texto original parezca ruso o polaco, traduce solo al idioma destino. Si ya está en ese idioma, devuélvelo igual.`;
+
+async function translateOvh(text, target) {
+  let lastError;
+  for (const model of rotateModels(OVH_LLM_MODELS, ovhLlmIndex++)) {
+    if (!reserveOvh(model)) continue;
+    try {
+      const r = await fetch(`${OVH}/chat/completions`, { method: 'POST', signal: AbortSignal.timeout(30000), headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model, temperature: 0, max_tokens: 1024, messages: [{ role: 'system', content: translationPrompt(target) }, { role: 'user', content: text }] }) });
+      if (!r.ok) { noteOvhFailure(model, r); throw new Error(`OVH LLM ${r.status}: ${(await r.text()).slice(0, 200)}`); }
+      const j = await r.json();
+      const out = j.choices?.[0]?.message?.content?.trim();
+      if (!out) throw new Error(`OVH LLM ${model}: respuesta vacía`);
+      console.log(`[LLM] Respaldo OVH ${model} OK`);
+      return out;
+    } catch (e) { lastError = e; console.error(`[LLM] OVH ${model} falló: ${e.message}`); }
+  }
+  throw lastError || new Error('OVH LLM: cubeta local llena o modelos en pausa');
+}
+
+function splitUtf8(text, maxBytes) {
+  const chunks = [];
+  let current = '';
+  for (const word of String(text).split(/(\s+)/)) {
+    if (current && Buffer.byteLength(current + word, 'utf8') > maxBytes) { chunks.push(current.trim()); current = word.trimStart(); }
+    else current += word;
+    while (Buffer.byteLength(current, 'utf8') > maxBytes) {
+      let cut = current;
+      while (Buffer.byteLength(cut, 'utf8') > maxBytes) cut = cut.slice(0, -1);
+      chunks.push(cut);
+      current = current.slice(cut.length);
+    }
+  }
+  if (current.trim()) chunks.push(current.trim());
+  return chunks.filter(Boolean);
+}
+
+// MyMemory anónimo: 5,000 caracteres/día por IP, máximo 500 bytes por consulta.
+// Sin correo personal en las peticiones; solo último respaldo.
+async function translateMyMemory(text, target, sourceLang) {
+  const source = langCode(sourceLang);
+  const dest = langCode(target);
+  if (!source || !dest || source === dest) throw new Error('MyMemory: idioma origen/destino no mapeado');
+  const parts = [];
+  for (const chunk of splitUtf8(text, 480)) {
+    const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(chunk)}&langpair=${encodeURIComponent(`${source}|${dest}`)}`;
+    const r = await fetch(url, { signal: AbortSignal.timeout(15000) });
+    if (!r.ok) throw new Error(`MyMemory ${r.status}`);
+    const j = await r.json();
+    const out = j.responseData?.translatedText?.trim();
+    if (j.quotaFinished || Number(j.responseStatus) >= 400 || !out || /QUERY LENGTH LIMIT|INVALID|NO QUERY SPECIFIED|MYMEMORY WARNING/i.test(out)) {
+      throw new Error(`MyMemory no disponible: ${j.responseStatus || 'cuota'}`);
+    }
+    parts.push(out);
+  }
+  console.log('[LLM] Respaldo MyMemory OK');
+  return parts.join(' ');
+}
+
+// Pollinations Classic anónimo: 1 respuesta cada 45 s y 100/día por IP.
+let pollinationsNextAt = 0;
+async function translatePollinations(text, target) {
+  if (Date.now() < pollinationsNextAt) throw new Error('Pollinations en espera local');
+  pollinationsNextAt = Date.now() + 45000;
+  const r = await fetch('https://text.pollinations.ai/openai', { method: 'POST', signal: AbortSignal.timeout(30000), headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'openai-fast', temperature: 0, messages: [{ role: 'system', content: translationPrompt(target) }, { role: 'user', content: text }] }) });
+  if (!r.ok) {
+    const seconds = Number(r.headers.get('retry-after')) || 45;
+    pollinationsNextAt = Date.now() + seconds * 1000;
+    throw new Error(`Pollinations ${r.status}`);
+  }
+  const j = await r.json();
+  const out = j.choices?.[0]?.message?.content?.trim();
+  if (!out) throw new Error('Pollinations: respuesta vacía');
+  console.log('[LLM] Respaldo Pollinations OK');
+  return out;
+}
+
+async function translate(text, target, sourceLang = null) {
   let lastError;
   for (const model of llmRotation()) {
     try {
-      const r = await groqRequest(model, (key) => fetch(`${GROQ}/chat/completions`, { method: 'POST', signal: AbortSignal.timeout(20000), headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, temperature: 0, ...(model.startsWith('openai/gpt-oss-') ? { max_completion_tokens: 1024, reasoning_effort: 'low' } : {}), messages: [{ role: 'system', content: `Eres un traductor. Traduce el texto del usuario al idioma: ${target}. ` + 'Responde SOLO con la traducción, sin comentarios.' + 'La respuesta debe estar SIEMPRE y SOLO en ese idioma, nunca en ruso ni en ningún otro idioma salvo que ese sea el idioma destino; aunque el texto original parezca ruso o polaco, traduce solo al idioma destino. ' + 'Si ya está en ese idioma, devuélvelo igual.' }, { role: 'user', content: text }] }) }));
+      const r = await groqRequest(model, (key) => fetch(`${GROQ}/chat/completions`, { method: 'POST', signal: AbortSignal.timeout(20000), headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, temperature: 0, ...(model.startsWith('openai/gpt-oss-') ? { max_completion_tokens: 1024, reasoning_effort: 'low' } : {}), messages: [{ role: 'system', content: translationPrompt(target) }, { role: 'user', content: text }] }) }));
       if (r.ok) { const j = await r.json(); return j.choices[0].message.content.trim(); }
       lastError = new Error(`LLM ${r.status}: ${await r.text()}`);
-      if (r.status !== 429 && r.status !== 404 && r.status !== 403) throw lastError;
-      console.error(`[LLM] ${model} devolvió ${r.status}; probando el siguiente modelo...`);
+      console.error(`[LLM] Groq ${model} devolvió ${r.status}; probando el siguiente modelo...`);
     } catch (e) {
-      if (!/^(Groq|LLM) (429|403|404):/.test(e.message || '')) throw e;
       lastError = e;
-      console.error(`[LLM] ${model} devolvió 429 en todas las keys; probando el siguiente modelo...`);
+      console.error(`[LLM] Groq ${model} no disponible; probando el siguiente modelo...`);
     }
+  }
+  for (const [name, fn] of [
+    ['OVH', () => translateOvh(text, target)],
+    ['MyMemory', () => translateMyMemory(text, target, sourceLang)],
+    ['Pollinations', () => translatePollinations(text, target)],
+  ]) {
+    try { return await fn(); }
+    catch (e) { lastError = e; console.error(`[LLM] Respaldo ${name} falló: ${e.message}`); }
   }
   throw lastError || new Error('LLM: no hay modelos disponibles');
 }
@@ -291,7 +435,7 @@ async function prepareChunk(pcm, guildId) {
   const { text, lang } = await transcribe(mono);
   if (text.length < 2) return null;
   const generalTarget = normalizeLanguage(targets.get(guildId) || DEFAULT_TARGET);
-  const translated = parsePersonalLanguage(lang) === generalTarget ? text : await translate(text, generalTarget);
+  const translated = parsePersonalLanguage(lang) === generalTarget ? text : await translate(text, generalTarget, lang);
   return { text, lang, generalTarget, translated };
 }
 
@@ -342,7 +486,7 @@ async function sendPersonalTranslations({ text, lang, name, generalTarget, sessi
   for (const [personal, userIds] of recipientsByLanguage) {
     let translatedPersonal;
     try {
-      translatedPersonal = await translate(text, personal);
+      translatedPersonal = await translate(text, personal, lang);
     } catch (e) {
       console.error(`Traducción personal a ${personal} falló:`, e.message);
       continue;
