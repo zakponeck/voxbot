@@ -57,13 +57,16 @@ async function groqRequest(model, makeRequest) {
   for (let i = 0; i < GROQ_KEYS.length; i++) {
     const idx = (first + i) % GROQ_KEYS.length;
     const slot = `${idx}:${model}`;
-    if (Date.now() < (blockedUntil.get(slot) || 0)) continue;
+    if (Date.now() < Math.max(blockedUntil.get(slot) || 0, blockedUntil.get(`${idx}:*`) || 0)) continue;
     try {
       const r = await makeRequest(GROQ_KEYS[idx]);
-      if (r.status !== 429 && r.status !== 401) { keyIndex = idx; return r; }
-      // 429: esperar lo que pida Groq (60 s si no lo dice). 401: key inválida, 1 hora.
+      // Round-robin real: reparte peticiones entre organizaciones en vez de
+      // quemar una key hasta que devuelva 429.
+      if (r.status !== 429 && r.status !== 401) { keyIndex = (idx + 1) % GROQ_KEYS.length; return r; }
+      // 429: esperar lo que pida Groq (60 s si no lo dice), solo este modelo.
+      // 401: key inválida para todo, 1 hora.
       const seconds = r.status === 401 ? 3600 : Number(r.headers.get('retry-after')) || 60;
-      blockedUntil.set(slot, Date.now() + seconds * 1000);
+      blockedUntil.set(r.status === 401 ? `${idx}:*` : slot, Date.now() + seconds * 1000);
       console.error(`Groq: key #${idx} en pausa ${seconds}s para ${model} (${r.status})`);
       lastError = new Error(`Groq ${r.status}: ${await r.text()}`);
     } catch (e) {
@@ -73,7 +76,9 @@ async function groqRequest(model, makeRequest) {
   throw lastError || new Error(`Groq 429: todas las keys están en pausa para ${model}`);
 }
 
-const STT_MODEL = process.env.STT_MODEL || 'whisper-large-v3-turbo';
+// Cada modelo Whisper tiene su propia cuota por organización: si turbo
+// devuelve 429 en todas las keys, whisper-large-v3 es un segundo cupo.
+const STT_MODELS = [...new Set([process.env.STT_MODEL || 'whisper-large-v3-turbo', 'whisper-large-v3'])];
 const LLM_MODELS = [...new Set([process.env.LLM_MODEL || 'openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b'])]; // Rotación de modelos LLM, en orden: ante 429 o 404 de Groq, translate() prueba el siguiente modelo con las mismas keys.
 const DEFAULT_TARGET = process.env.DEFAULT_TARGET || 'español';
 // Canal de texto fijo para la transcripción/traducciones (p. ej. #bot-commands).
@@ -207,19 +212,29 @@ function wav(pcm) {
 
 // ---------- Groq ----------
 async function transcribe(mono) {
-  const r = await groqRequest(STT_MODEL, (key) => {
-    const form = new FormData();
-    form.append('file', new Blob([wav(mono)], { type: 'audio/wav' }), 'audio.wav');
-    form.append('model', STT_MODEL);
-    form.append('response_format', 'verbose_json');
-    form.append('temperature', '0');
-    return fetch(`${GROQ}/audio/transcriptions`, { method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: form, signal: AbortSignal.timeout(20000) });
-  });
-  if (!r.ok) throw new Error(`STT ${r.status}: ${await r.text()}`);
-  const j = await r.json();
-  // Descarta los tramos que Whisper marca como probable silencio o ruido.
-  const text = j.segments ? j.segments.filter((s) => !(s.no_speech_prob > 0.6 && s.avg_logprob < -1)).map((s) => s.text).join('') : j.text || '';
-  return { text: text.trim(), lang: j.language || '?' };
+  let lastError;
+  for (const model of STT_MODELS) {
+    try {
+      const r = await groqRequest(model, (key) => {
+        const form = new FormData();
+        form.append('file', new Blob([wav(mono)], { type: 'audio/wav' }), 'audio.wav');
+        form.append('model', model);
+        form.append('response_format', 'verbose_json');
+        form.append('temperature', '0');
+        return fetch(`${GROQ}/audio/transcriptions`, { method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: form, signal: AbortSignal.timeout(20000) });
+      });
+      if (!r.ok) throw new Error(`STT ${r.status}: ${await r.text()}`);
+      const j = await r.json();
+      // Descarta los tramos que Whisper marca como probable silencio o ruido.
+      const text = j.segments ? j.segments.filter((s) => !(s.no_speech_prob > 0.6 && s.avg_logprob < -1)).map((s) => s.text).join('') : j.text || '';
+      return { text: text.trim(), lang: j.language || '?' };
+    } catch (e) {
+      lastError = e;
+      if (!/^Groq 429:/.test(e.message || '')) throw e;
+      console.error(`[STT] ${model} devolvió 429 en todas las keys; probando el siguiente modelo...`);
+    }
+  }
+  throw lastError || new Error('STT: no hay modelos disponibles');
 }
 
 async function translate(text, target) {
