@@ -1,7 +1,8 @@
 // VoxBot: traduce voz a texto en tiempo real en canales de voz de Discord.
 // Flujo: voz -> Groq Whisper -> Groq LLM -> canal de texto + Azure Speech (voz).
 // Respaldos gratis si Groq se satura: OVH anónimo (Whisper/Llama y otros),
-// Cloudflare/Deepgram/AssemblyAI/Speechmatics/Gladia para voz si sus llaves
+// Cloudflare/Deepgram/AssemblyAI/Speechmatics/Gladia y luego Mistral/Cohere/
+// Rime/Azure Speech/Cartesia/Google para voz si sus llaves
 // están en Render, y Azure Translator/Z.AI/MyMemory/Pollinations para traducción.
 // Ninguna llave va en el código ni en chat: solo variables de entorno de Render.
 import 'dotenv/config';
@@ -28,6 +29,7 @@ import {
   AudioPlayerStatus,
 } from '@discordjs/voice';
 import prism from 'prism-media';
+import { transcribeExtra } from './stt-fallbacks.js';
 
 const TOKEN = process.env.DISCORD_TOKEN;
 const GROQ_KEYS = (process.env.GROQ_API_KEYS || process.env.GROQ_API_KEY || '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -483,6 +485,9 @@ async function transcribe(mono) {
     try { return await fn(mono); }
     catch (e) { lastError = e; if (!/sin llave configurada/.test(e.message)) console.error(`[STT] Respaldo ${name} falló: ${e.message}`); }
   }
+  // Respaldos extra gratis (Mistral/Cohere/Rime/Azure Speech/Cartesia/Google).
+  try { return await transcribeExtra(mono, wav); }
+  catch (e) { lastError = lastError || e; console.error('[STT] Respaldos extra fallaron:', e.message); }
   throw lastError || new Error('STT: no hay modelos disponibles');
 }
 
